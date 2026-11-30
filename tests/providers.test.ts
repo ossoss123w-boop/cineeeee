@@ -1,0 +1,58 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { PROVEEDORES, resolveProviderUrl } from '../src/config/providers.ts';
+import { sanitizeHttpUrl, sortedPairId, isValidUsername } from '../src/utils/security.ts';
+
+test('index.html has CSP, no-referrer, and contains zero plaintext video provider domains or TMDB keys', () => {
+  const html = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  assert.ok(html.includes('Content-Security-Policy'));
+  assert.ok(html.includes('name="referrer" content="no-referrer"'));
+  assert.equal(html.includes('embed69.org'), false);
+  assert.equal(html.includes('vidlink.pro'), false);
+  assert.equal(html.includes('vidnest.fun'), false);
+  assert.equal(html.includes('vidrock.net'), false);
+  assert.equal(html.includes('vidsrc.sh'), false);
+  assert.equal(html.includes('7dc55c684f2f3e488da4df1b07069c98'), false);
+});
+
+test('sanitizeHttpUrl strictly allows http/https and blocks javascript: and data:', () => {
+  assert.equal(sanitizeHttpUrl('https://example.com/avatar.png'), 'https://example.com/avatar.png');
+  assert.equal(sanitizeHttpUrl('http://cdn.example.org/video.mp4'), 'http://cdn.example.org/video.mp4');
+  assert.equal(sanitizeHttpUrl('javascript:alert(1)'), '');
+  assert.equal(sanitizeHttpUrl('data:text/html,<script>alert(1)</script>'), '');
+  assert.equal(sanitizeHttpUrl('vbscript:msgbox(1)'), '');
+  assert.equal(sanitizeHttpUrl('   '), '');
+});
+
+test('all 8 runtime-decoded providers split 4 dubbed / 4 subbed and generate expected URLs', () => {
+  const dub = PROVEEDORES.filter((p) => p.category === 'dub');
+  const sub = PROVEEDORES.filter((p) => p.category === 'sub');
+  assert.equal(dub.length, 4);
+  assert.equal(sub.length, 4);
+
+  const movieUrls = PROVEEDORES.map((p) => resolveProviderUrl(p, 'movie', 550, 1, 1, 'tt0137523'));
+  assert.deepEqual(movieUrls, [
+    'https://embed69.org/f/tt0137523',
+    'https://vidlink.pro/movie/550?primaryColor=e11d48&autoplay=true',
+    'https://vidnest.fun/movie/550?lang=es',
+    'https://vidrock.net/movie/550',
+    'https://vidsrc.sh/embed/movie?tmdb=550&ds_lang=es',
+    'https://vidprime.top/movie/550',
+    'https://www.viduki.net/1/movie/550',
+    'https://www.2embed.cc/embed/550?lang=es',
+  ]);
+
+  assert.equal(
+    resolveProviderUrl(PROVEEDORES[0], 'tv', 1396, 2, 5, 'tt0903747'),
+    'https://embed69.org/f/tt0903747-2x05'
+  );
+});
+
+test('sortedPairId and username validation behave deterministically', () => {
+  assert.equal(sortedPairId('uidB', 'uidA'), 'uidA_uidB');
+  assert.equal(sortedPairId('uidA', 'uidB'), 'uidA_uidB');
+  assert.equal(isValidUsername('@by_monta'), true);
+  assert.equal(isValidUsername('ab'), false);
+  assert.equal(isValidUsername('bad user!'), false);
+});

@@ -1,0 +1,204 @@
+export type MediaType = 'movie' | 'tv';
+export type ServerGroup = 'dub' | 'sub' | 'direct';
+export type ViewName = 'home' | 'movies' | 'tv' | 'anime' | 'discover' | 'mylist' | 'amigos' | 'watch';
+export type LibraryTab = 'mylist' | 'favorites' | 'watchlist' | 'history';
+
+export interface MediaItem {
+  id: number;
+  media_type?: MediaType;
+  title?: string;
+  name?: string;
+  original_title?: string;
+  original_name?: string;
+  overview?: string;
+  poster_path?: string | null;
+  backdrop_path?: string | null;
+  vote_average?: number;
+  release_date?: string;
+  first_air_date?: string;
+  original_language?: string;
+  origin_country?: string[];
+  genre_ids?: number[];
+  imdb_id?: string;
+  external_ids?: {
+    imdb_id?: string | null;
+  };
+}
+
+export interface SavedMediaItem {
+  uid?: string;
+  id: number;
+  media_type: MediaType;
+  title: string;
+  poster_path: string;
+  backdrop_path: string;
+  vote_average: number;
+  release_date: string;
+  overview: string;
+  original_language: string;
+  addedAt?: unknown;
+}
+
+export interface WatchHistoryItem {
+  uid?: string;
+  id: number;
+  media_type: MediaType;
+  title: string;
+  poster_path: string;
+  backdrop_path: string;
+  vote_average: number;
+  release_date: string;
+  lastSeason: number;
+  lastEpisode: number;
+  positionSeconds: number;
+  durationSeconds: number;
+  progressPercent: number;
+  serverId: string;
+  updatedAtMs?: number;
+  updatedAt?: unknown;
+}
+
+export interface UserProfile {
+  uid: string;
+  email: string;
+  username: string;
+  usernameLower: string;
+  displayName: string;
+  photoUrl: string;
+  bio: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface PublicProfile {
+  uid: string;
+  username: string;
+  usernameLower: string;
+  displayName: string;
+  photoUrl: string;
+  bio: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export type FriendRequestStatus = 'pending' | 'accepted' | 'rejected';
+
+export interface FriendRequestDoc {
+  pairId: string;
+  participants: [string, string];
+  fromUid: string;
+  toUid: string;
+  fromUsername: string;
+  fromDisplayName: string;
+  fromPhotoUrl: string;
+  toUsername: string;
+  toDisplayName: string;
+  toPhotoUrl: string;
+  status: FriendRequestStatus;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface PrivateChatMessage {
+  id: string;
+  chatId: string;
+  participants: [string, string];
+  senderUid: string;
+  senderName: string;
+  type: 'text' | 'watch_invite';
+  text: string;
+  roomId: string;
+  movieTitle: string;
+  mediaType: MediaType | '';
+  tmdbId: number;
+  posterPath: string;
+  createdAt?: unknown;
+}
+
+export interface WatchRoomDoc {
+  roomId: string;
+  hostUid: string;
+  hostName: string;
+  title: string;
+  mediaType: MediaType;
+  tmdbId: number;
+  imdbId: string;
+  posterPath: string;
+  season: number;
+  episode: number;
+  serverGroup: ServerGroup;
+  serverIdx: number;
+  serverLabel: string;
+  serverUrl: string;
+  isPlaying: boolean;
+  positionSeconds: number;
+  durationSeconds: number;
+  playbackUpdatedAtMs: number;
+  lastUpdatedByUid: string;
+  lastUpdatedByName: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface WatchRoomParticipant {
+  roomId: string;
+  uid: string;
+  username: string;
+  displayName: string;
+  photoUrl: string;
+  peerId: string;
+  micActive: boolean;
+  joinedAt?: unknown;
+  lastSeenAt?: unknown;
+}
+
+export interface WatchRoomMessage {
+  id: string;
+  roomId: string;
+  senderUid: string;
+  senderName: string;
+  senderPhoto: string;
+  text: string;
+  createdAt?: unknown;
+}
+
+export interface EpisodeSummary {
+  id?: number;
+  episode_number: number;
+  name?: string;
+  overview?: string;
+  runtime?: number;
+  still_path?: string | null;
+}
+
+export interface ProviderConfig {
+  id: string;
+  nombre: string;
+  category: ServerGroup;
+  langTag: string;
+  requiresImdb?: boolean;
+  isDirectVideo?: boolean;
+  getUrl: (
+    tipo: MediaType,
+    id: number,
+    temporada?: number,
+    episodio?: number,
+    imdbId?: string,
+    directStreamUrl?: string
+  ) => string;
+}
+
+export interface PlayerTarget {
+  tipo: MediaType;
+  id: number;
+  titulo: string;
+  temporada?: number;
+  episodio?: number;
+  imdbId?: string;
+  episodes?: EpisodeSummary[];
+  itemMeta?: MediaItem | null;
+  resumeSeconds?: number;
+  preferredServerId?: string;
+  directVideoUrl?: string;
+  watchRoomId?: string;
+}

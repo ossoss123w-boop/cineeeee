@@ -1,0 +1,260 @@
+{
+  "entities": {
+    "UserPrivateProfile": {
+      "title": "UserPrivateProfile",
+      "description": "Private user account record including verified email and profile settings.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "username": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-zA-Z0-9_.\\-]+$" },
+        "usernameLower": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-z0-9_.\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "photoUrl": { "type": "string", "maxLength": 500 },
+        "bio": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "username", "usernameLower", "displayName", "photoUrl", "bio", "createdAt", "updatedAt"]
+    },
+    "PublicProfile": {
+      "title": "PublicProfile",
+      "description": "Publicly searchable user profile without PII such as email.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-zA-Z0-9_.\\-]+$" },
+        "usernameLower": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-z0-9_.\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "photoUrl": { "type": "string", "maxLength": 500 },
+        "bio": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "username", "usernameLower", "displayName", "photoUrl", "bio", "createdAt", "updatedAt"]
+    },
+    "UsernameClaim": {
+      "title": "UsernameClaim",
+      "description": "Unique lowercase username reservation record.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-zA-Z0-9_.\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "username", "createdAt"]
+    },
+    "UserSavedMedia": {
+      "title": "UserSavedMedia",
+      "description": "Favorite, My List, or Watchlist media item saved by user.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "id": { "type": "number" },
+        "media_type": { "type": "string", "enum": ["movie", "tv"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "poster_path": { "type": "string", "maxLength": 300 },
+        "backdrop_path": { "type": "string", "maxLength": 300 },
+        "vote_average": { "type": "number" },
+        "release_date": { "type": "string", "maxLength": 30 },
+        "overview": { "type": "string", "maxLength": 1200 },
+        "original_language": { "type": "string", "maxLength": 16 },
+        "addedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "id", "media_type", "title", "poster_path", "backdrop_path", "vote_average", "release_date", "overview", "original_language", "addedAt"]
+    },
+    "WatchHistoryItem": {
+      "title": "WatchHistoryItem",
+      "description": "Exact playback resume state for Continue Watching.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "id": { "type": "number" },
+        "media_type": { "type": "string", "enum": ["movie", "tv"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "poster_path": { "type": "string", "maxLength": 300 },
+        "backdrop_path": { "type": "string", "maxLength": 300 },
+        "vote_average": { "type": "number" },
+        "release_date": { "type": "string", "maxLength": 30 },
+        "lastSeason": { "type": "number" },
+        "lastEpisode": { "type": "number" },
+        "positionSeconds": { "type": "number" },
+        "durationSeconds": { "type": "number" },
+        "progressPercent": { "type": "number" },
+        "serverId": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "id", "media_type", "title", "poster_path", "backdrop_path", "vote_average", "release_date", "lastSeason", "lastEpisode", "positionSeconds", "durationSeconds", "progressPercent", "serverId", "updatedAt"]
+    },
+    "FriendRequest": {
+      "title": "FriendRequest",
+      "description": "Friend request and friendship state keyed by sortedPairId.",
+      "type": "object",
+      "properties": {
+        "pairId": { "type": "string", "minLength": 3, "maxLength": 260 },
+        "participants": { "type": "array" },
+        "fromUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "toUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "fromUsername": { "type": "string", "maxLength": 24 },
+        "fromDisplayName": { "type": "string", "maxLength": 50 },
+        "fromPhotoUrl": { "type": "string", "maxLength": 500 },
+        "toUsername": { "type": "string", "maxLength": 24 },
+        "toDisplayName": { "type": "string", "maxLength": 50 },
+        "toPhotoUrl": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["pending", "accepted", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["pairId", "participants", "fromUid", "toUid", "fromUsername", "fromDisplayName", "fromPhotoUrl", "toUsername", "toDisplayName", "toPhotoUrl", "status", "createdAt", "updatedAt"]
+    },
+    "PrivateChat": {
+      "title": "PrivateChat",
+      "description": "Private 1:1 chat thread unlocked only when friendRequests/{chatId} is accepted.",
+      "type": "object",
+      "properties": {
+        "chatId": { "type": "string", "minLength": 3, "maxLength": 260 },
+        "participants": { "type": "array" },
+        "lastMessageText": { "type": "string", "maxLength": 400 },
+        "lastMessageAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["chatId", "participants", "lastMessageText", "lastMessageAt", "createdAt", "updatedAt"]
+    },
+    "PrivateChatMessage": {
+      "title": "PrivateChatMessage",
+      "description": "Message or Watch2Together invite inside an accepted friend chat.",
+      "type": "object",
+      "properties": {
+        "chatId": { "type": "string", "minLength": 3, "maxLength": 260 },
+        "participants": { "type": "array" },
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "type": { "type": "string", "enum": ["text", "watch_invite"] },
+        "text": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "roomId": { "type": "string", "maxLength": 64 },
+        "movieTitle": { "type": "string", "maxLength": 200 },
+        "mediaType": { "type": "string", "enum": ["movie", "tv", ""] },
+        "tmdbId": { "type": "number" },
+        "posterPath": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["chatId", "participants", "senderUid", "senderName", "type", "text", "roomId", "movieTitle", "mediaType", "tmdbId", "posterPath", "createdAt"]
+    },
+    "WatchRoom": {
+      "title": "WatchRoom",
+      "description": "Synchronized Watch2Together shared room state.",
+      "type": "object",
+      "properties": {
+        "roomId": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "hostName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "mediaType": { "type": "string", "enum": ["movie", "tv"] },
+        "tmdbId": { "type": "number" },
+        "imdbId": { "type": "string", "maxLength": 32 },
+        "posterPath": { "type": "string", "maxLength": 300 },
+        "season": { "type": "number" },
+        "episode": { "type": "number" },
+        "serverGroup": { "type": "string", "enum": ["dub", "sub", "direct"] },
+        "serverIdx": { "type": "number" },
+        "serverLabel": { "type": "string", "maxLength": 80 },
+        "serverUrl": { "type": "string", "maxLength": 500 },
+        "isPlaying": { "type": "boolean" },
+        "positionSeconds": { "type": "number" },
+        "durationSeconds": { "type": "number" },
+        "playbackUpdatedAtMs": { "type": "number" },
+        "lastUpdatedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "lastUpdatedByName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["roomId", "hostUid", "hostName", "title", "mediaType", "tmdbId", "imdbId", "posterPath", "season", "episode", "serverGroup", "serverIdx", "serverLabel", "serverUrl", "isPlaying", "positionSeconds", "durationSeconds", "playbackUpdatedAtMs", "lastUpdatedByUid", "lastUpdatedByName", "createdAt", "updatedAt"]
+    },
+    "WatchRoomParticipant": {
+      "title": "WatchRoomParticipant",
+      "description": "Active user presence inside a Watch2Together room.",
+      "type": "object",
+      "properties": {
+        "roomId": { "type": "string", "minLength": 4, "maxLength": 64 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "username": { "type": "string", "maxLength": 24 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "photoUrl": { "type": "string", "maxLength": 500 },
+        "peerId": { "type": "string", "maxLength": 128 },
+        "micActive": { "type": "boolean" },
+        "joinedAt": { "type": "string", "format": "date-time" },
+        "lastSeenAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["roomId", "uid", "username", "displayName", "photoUrl", "peerId", "micActive", "joinedAt", "lastSeenAt"]
+    },
+    "WatchRoomMessage": {
+      "title": "WatchRoomMessage",
+      "description": "Live chat message inside a Watch2Together room.",
+      "type": "object",
+      "properties": {
+        "roomId": { "type": "string", "minLength": 4, "maxLength": 64 },
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "senderPhoto": { "type": "string", "maxLength": 500 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["roomId", "senderUid", "senderName", "senderPhoto", "text", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserPrivateProfile" },
+      "description": "Owner-only private user profile containing email and account metadata."
+    },
+    "/users/{uid}/favorites/{itemKey}": {
+      "schema": { "$ref": "#/entities/UserSavedMedia" },
+      "description": "User favorite movies and series."
+    },
+    "/users/{uid}/mylist/{itemKey}": {
+      "schema": { "$ref": "#/entities/UserSavedMedia" },
+      "description": "User personal list movies and series."
+    },
+    "/users/{uid}/watchlist/{itemKey}": {
+      "schema": { "$ref": "#/entities/UserSavedMedia" },
+      "description": "User watchlist movies and series."
+    },
+    "/users/{uid}/history/{itemKey}": {
+      "schema": { "$ref": "#/entities/WatchHistoryItem" },
+      "description": "Exact playback progress per movie or TV episode for Continue Watching."
+    },
+    "/publicProfiles/{uid}": {
+      "schema": { "$ref": "#/entities/PublicProfile" },
+      "description": "Publicly searchable profile card without private PII."
+    },
+    "/usernames/{usernameLower}": {
+      "schema": { "$ref": "#/entities/UsernameClaim" },
+      "description": "Unique lowercase username lock mapping."
+    },
+    "/friendRequests/{pairId}": {
+      "schema": { "$ref": "#/entities/FriendRequest" },
+      "description": "Friend request and friendship state keyed by sortedPairId."
+    },
+    "/chats/{chatId}": {
+      "schema": { "$ref": "#/entities/PrivateChat" },
+      "description": "Private 1:1 chat thread restricted to accepted friends."
+    },
+    "/chats/{chatId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/PrivateChatMessage" },
+      "description": "Real-time messages and Watch2Together invite cards inside an accepted friend chat."
+    },
+    "/watchRooms/{roomId}": {
+      "schema": { "$ref": "#/entities/WatchRoom" },
+      "description": "Shared Watch2Together synchronized player room state."
+    },
+    "/watchRooms/{roomId}/participants/{uid}": {
+      "schema": { "$ref": "#/entities/WatchRoomParticipant" },
+      "description": "Participants currently connected to a Watch2Together room."
+    },
+    "/watchRooms/{roomId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/WatchRoomMessage" },
+      "description": "Real-time chat messages inside a Watch2Together room."
+    }
+  }
+}

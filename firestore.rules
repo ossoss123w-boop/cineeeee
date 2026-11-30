@@ -1,0 +1,441 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net: Default-deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened Primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidPairId(pairId) {
+      return pairId is string && pairId.size() >= 3 && pairId.size() <= 260 && pairId.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidUsernameKey(uname) {
+      return uname is string && uname.size() >= 3 && uname.size() <= 24 && uname.matches('^[a-z0-9_.\\-]+$');
+    }
+
+    function isValidHttpOrEmpty(url) {
+      return url is string && url.size() <= 500 && (url == '' || url.matches('^https?://[^\\s]+$'));
+    }
+
+    function isValidParticipantsPair(list) {
+      return list is list
+        && list.size() == 2
+        && list[0] is string && list[0].size() >= 1 && list[0].size() <= 128
+        && list[1] is string && list[1].size() >= 1 && list[1].size() <= 128
+        && list[0] != list[1];
+    }
+
+    function isAcceptedFriend(chatId) {
+      return exists(/databases/$(database)/documents/friendRequests/$(chatId))
+        && get(/databases/$(database)/documents/friendRequests/$(chatId)).data.status == 'accepted'
+        && request.auth.uid in get(/databases/$(database)/documents/friendRequests/$(chatId)).data.participants;
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidUserPrivateProfile(data, uid) {
+      return data.keys().hasAll(['uid', 'email', 'username', 'usernameLower', 'displayName', 'photoUrl', 'bio', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'username', 'usernameLower', 'displayName', 'photoUrl', 'bio', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == uid && data.uid == request.auth.uid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.username is string && data.username.size() >= 3 && data.username.size() <= 24 && data.username.matches('^[a-zA-Z0-9_.\\-]+$')
+        && isValidUsernameKey(data.usernameLower)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 50
+        && isValidHttpOrEmpty(data.photoUrl)
+        && data.bio is string && data.bio.size() <= 240
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPublicProfile(data, uid) {
+      return data.keys().hasAll(['uid', 'username', 'usernameLower', 'displayName', 'photoUrl', 'bio', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'username', 'usernameLower', 'displayName', 'photoUrl', 'bio', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == uid && data.uid == request.auth.uid
+        && data.username is string && data.username.size() >= 3 && data.username.size() <= 24 && data.username.matches('^[a-zA-Z0-9_.\\-]+$')
+        && isValidUsernameKey(data.usernameLower)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 50
+        && isValidHttpOrEmpty(data.photoUrl)
+        && data.bio is string && data.bio.size() <= 240
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUsernameClaim(data) {
+      return data.keys().hasAll(['uid', 'username', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'username', 'createdAt'])
+        && data.uid is string && data.uid == request.auth.uid
+        && data.username is string && data.username.size() >= 3 && data.username.size() <= 24 && data.username.matches('^[a-zA-Z0-9_.\\-]+$')
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSavedMedia(data, uid) {
+      return data.keys().hasAll(['uid', 'id', 'media_type', 'title', 'poster_path', 'backdrop_path', 'vote_average', 'release_date', 'overview', 'original_language', 'addedAt'])
+        && data.keys().hasOnly(['uid', 'id', 'media_type', 'title', 'poster_path', 'backdrop_path', 'vote_average', 'release_date', 'overview', 'original_language', 'addedAt'])
+        && data.uid is string && data.uid == uid && data.uid == request.auth.uid
+        && data.id is number && data.id > 0
+        && data.media_type in ['movie', 'tv']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.poster_path is string && data.poster_path.size() <= 300
+        && data.backdrop_path is string && data.backdrop_path.size() <= 300
+        && data.vote_average is number && data.vote_average >= 0 && data.vote_average <= 10
+        && data.release_date is string && data.release_date.size() <= 30
+        && data.overview is string && data.overview.size() <= 1200
+        && data.original_language is string && data.original_language.size() <= 16
+        && data.addedAt is timestamp;
+    }
+
+    function isValidHistoryItem(data, uid) {
+      return data.keys().hasAll(['uid', 'id', 'media_type', 'title', 'poster_path', 'backdrop_path', 'vote_average', 'release_date', 'lastSeason', 'lastEpisode', 'positionSeconds', 'durationSeconds', 'progressPercent', 'serverId', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'id', 'media_type', 'title', 'poster_path', 'backdrop_path', 'vote_average', 'release_date', 'lastSeason', 'lastEpisode', 'positionSeconds', 'durationSeconds', 'progressPercent', 'serverId', 'updatedAt'])
+        && data.uid is string && data.uid == uid && data.uid == request.auth.uid
+        && data.id is number && data.id > 0
+        && data.media_type in ['movie', 'tv']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.poster_path is string && data.poster_path.size() <= 300
+        && data.backdrop_path is string && data.backdrop_path.size() <= 300
+        && data.vote_average is number && data.vote_average >= 0 && data.vote_average <= 10
+        && data.release_date is string && data.release_date.size() <= 30
+        && data.lastSeason is number && data.lastSeason >= 1 && data.lastSeason <= 200
+        && data.lastEpisode is number && data.lastEpisode >= 1 && data.lastEpisode <= 5000
+        && data.positionSeconds is number && data.positionSeconds >= 0 && data.positionSeconds <= 86400
+        && data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 86400
+        && data.progressPercent is number && data.progressPercent >= 0 && data.progressPercent <= 100
+        && data.serverId is string && data.serverId.size() <= 64
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFriendRequest(data, pairId) {
+      return data.keys().hasAll(['pairId', 'participants', 'fromUid', 'toUid', 'fromUsername', 'fromDisplayName', 'fromPhotoUrl', 'toUsername', 'toDisplayName', 'toPhotoUrl', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['pairId', 'participants', 'fromUid', 'toUid', 'fromUsername', 'fromDisplayName', 'fromPhotoUrl', 'toUsername', 'toDisplayName', 'toPhotoUrl', 'status', 'createdAt', 'updatedAt'])
+        && data.pairId is string && data.pairId == pairId
+        && isValidParticipantsPair(data.participants)
+        && data.fromUid is string && data.fromUid.size() >= 1 && data.fromUid.size() <= 128
+        && data.toUid is string && data.toUid.size() >= 1 && data.toUid.size() <= 128
+        && data.fromUid != data.toUid
+        && data.fromUid in data.participants
+        && data.toUid in data.participants
+        && data.fromUsername is string && data.fromUsername.size() <= 24
+        && data.fromDisplayName is string && data.fromDisplayName.size() >= 1 && data.fromDisplayName.size() <= 50
+        && isValidHttpOrEmpty(data.fromPhotoUrl)
+        && data.toUsername is string && data.toUsername.size() <= 24
+        && data.toDisplayName is string && data.toDisplayName.size() >= 1 && data.toDisplayName.size() <= 50
+        && isValidHttpOrEmpty(data.toPhotoUrl)
+        && data.status in ['pending', 'accepted', 'rejected']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPrivateChat(data, chatId) {
+      return data.keys().hasAll(['chatId', 'participants', 'lastMessageText', 'lastMessageAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['chatId', 'participants', 'lastMessageText', 'lastMessageAt', 'createdAt', 'updatedAt'])
+        && data.chatId is string && data.chatId == chatId
+        && isValidParticipantsPair(data.participants)
+        && data.lastMessageText is string && data.lastMessageText.size() <= 400
+        && data.lastMessageAt is timestamp
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPrivateChatMessage(data, chatId) {
+      return data.keys().hasAll(['chatId', 'participants', 'senderUid', 'senderName', 'type', 'text', 'roomId', 'movieTitle', 'mediaType', 'tmdbId', 'posterPath', 'createdAt'])
+        && data.keys().hasOnly(['chatId', 'participants', 'senderUid', 'senderName', 'type', 'text', 'roomId', 'movieTitle', 'mediaType', 'tmdbId', 'posterPath', 'createdAt'])
+        && data.chatId is string && data.chatId == chatId
+        && isValidParticipantsPair(data.participants)
+        && data.senderUid is string && data.senderUid == request.auth.uid
+        && data.senderUid in data.participants
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 50
+        && data.type in ['text', 'watch_invite']
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 1000
+        && data.roomId is string && data.roomId.size() <= 64
+        && data.movieTitle is string && data.movieTitle.size() <= 200
+        && data.mediaType in ['movie', 'tv', '']
+        && data.tmdbId is number && data.tmdbId >= 0
+        && data.posterPath is string && data.posterPath.size() <= 300
+        && data.createdAt is timestamp;
+    }
+
+    function isValidWatchRoom(data, roomId) {
+      return data.keys().hasAll(['roomId', 'hostUid', 'hostName', 'title', 'mediaType', 'tmdbId', 'imdbId', 'posterPath', 'season', 'episode', 'serverGroup', 'serverIdx', 'serverLabel', 'serverUrl', 'isPlaying', 'positionSeconds', 'durationSeconds', 'playbackUpdatedAtMs', 'lastUpdatedByUid', 'lastUpdatedByName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['roomId', 'hostUid', 'hostName', 'title', 'mediaType', 'tmdbId', 'imdbId', 'posterPath', 'season', 'episode', 'serverGroup', 'serverIdx', 'serverLabel', 'serverUrl', 'isPlaying', 'positionSeconds', 'durationSeconds', 'playbackUpdatedAtMs', 'lastUpdatedByUid', 'lastUpdatedByName', 'createdAt', 'updatedAt'])
+        && data.roomId is string && data.roomId == roomId
+        && data.hostUid is string && data.hostUid.size() >= 1 && data.hostUid.size() <= 128
+        && data.hostName is string && data.hostName.size() >= 1 && data.hostName.size() <= 50
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.mediaType in ['movie', 'tv']
+        && data.tmdbId is number && data.tmdbId >= 0
+        && data.imdbId is string && data.imdbId.size() <= 32
+        && data.posterPath is string && data.posterPath.size() <= 300
+        && data.season is number && data.season >= 1 && data.season <= 200
+        && data.episode is number && data.episode >= 1 && data.episode <= 5000
+        && data.serverGroup in ['dub', 'sub', 'direct']
+        && data.serverIdx is number && data.serverIdx >= 0 && data.serverIdx <= 50
+        && data.serverLabel is string && data.serverLabel.size() >= 1 && data.serverLabel.size() <= 80
+        && isValidHttpOrEmpty(data.serverUrl)
+        && data.isPlaying is bool
+        && data.positionSeconds is number && data.positionSeconds >= 0 && data.positionSeconds <= 86400
+        && data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 86400
+        && data.playbackUpdatedAtMs is number && data.playbackUpdatedAtMs >= 0
+        && data.lastUpdatedByUid is string && data.lastUpdatedByUid == request.auth.uid
+        && data.lastUpdatedByName is string && data.lastUpdatedByName.size() >= 1 && data.lastUpdatedByName.size() <= 50
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWatchParticipant(data, roomId, uid) {
+      return data.keys().hasAll(['roomId', 'uid', 'username', 'displayName', 'photoUrl', 'peerId', 'micActive', 'joinedAt', 'lastSeenAt'])
+        && data.keys().hasOnly(['roomId', 'uid', 'username', 'displayName', 'photoUrl', 'peerId', 'micActive', 'joinedAt', 'lastSeenAt'])
+        && data.roomId is string && data.roomId == roomId
+        && data.uid is string && data.uid == uid && data.uid == request.auth.uid
+        && data.username is string && data.username.size() <= 24
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 50
+        && isValidHttpOrEmpty(data.photoUrl)
+        && data.peerId is string && data.peerId.size() <= 128
+        && data.micActive is bool
+        && data.joinedAt is timestamp
+        && data.lastSeenAt is timestamp;
+    }
+
+    function isValidWatchMessage(data, roomId) {
+      return data.keys().hasAll(['roomId', 'senderUid', 'senderName', 'senderPhoto', 'text', 'createdAt'])
+        && data.keys().hasOnly(['roomId', 'senderUid', 'senderName', 'senderPhoto', 'text', 'createdAt'])
+        && data.roomId is string && data.roomId == roomId
+        && data.senderUid is string && data.senderUid == request.auth.uid
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 50
+        && isValidHttpOrEmpty(data.senderPhoto)
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 1000
+        && data.createdAt is timestamp;
+    }
+
+    // 4. Collection Rules
+    match /users/{uid} {
+      allow get: if isOwner(uid) && isValidId(uid);
+      allow list: if false;
+      allow create: if isOwner(uid) && isValidId(uid)
+        && isValidUserPrivateProfile(incoming(), uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(uid) && isValidId(uid)
+        && isValidUserPrivateProfile(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['username', 'usernameLower', 'displayName', 'photoUrl', 'bio', 'updatedAt']);
+      allow delete: if false;
+
+      match /favorites/{itemKey} {
+        allow get: if isOwner(uid) && isValidId(itemKey);
+        allow list: if isOwner(uid) && request.query.limit <= 100;
+        allow create: if isOwner(uid) && isValidId(itemKey)
+          && isValidSavedMedia(incoming(), uid)
+          && incoming().addedAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(uid) && isValidId(itemKey);
+      }
+
+      match /mylist/{itemKey} {
+        allow get: if isOwner(uid) && isValidId(itemKey);
+        allow list: if isOwner(uid) && request.query.limit <= 100;
+        allow create: if isOwner(uid) && isValidId(itemKey)
+          && isValidSavedMedia(incoming(), uid)
+          && incoming().addedAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(uid) && isValidId(itemKey);
+      }
+
+      match /watchlist/{itemKey} {
+        allow get: if isOwner(uid) && isValidId(itemKey);
+        allow list: if isOwner(uid) && request.query.limit <= 100;
+        allow create: if isOwner(uid) && isValidId(itemKey)
+          && isValidSavedMedia(incoming(), uid)
+          && incoming().addedAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(uid) && isValidId(itemKey);
+      }
+
+      match /history/{itemKey} {
+        allow get: if isOwner(uid) && isValidId(itemKey);
+        allow list: if isOwner(uid) && request.query.limit <= 100;
+        allow create: if isOwner(uid) && isValidId(itemKey)
+          && isValidHistoryItem(incoming(), uid)
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(uid) && isValidId(itemKey)
+          && isValidHistoryItem(incoming(), uid)
+          && incoming().uid == existing().uid
+          && incoming().id == existing().id
+          && incoming().media_type == existing().media_type
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'poster_path', 'backdrop_path', 'vote_average', 'release_date', 'lastSeason', 'lastEpisode', 'positionSeconds', 'durationSeconds', 'progressPercent', 'serverId', 'updatedAt']);
+        allow delete: if isOwner(uid) && isValidId(itemKey);
+      }
+    }
+
+    match /publicProfiles/{uid} {
+      allow get: if isSignedIn() && isValidId(uid);
+      allow list: if isSignedIn() && request.query.limit <= 20;
+      allow create: if isOwner(uid) && isValidId(uid)
+        && isValidPublicProfile(incoming(), uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(uid) && isValidId(uid)
+        && isValidPublicProfile(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['username', 'usernameLower', 'displayName', 'photoUrl', 'bio', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /usernames/{usernameLower} {
+      allow get: if isSignedIn() && isValidUsernameKey(usernameLower);
+      allow list: if false;
+      allow create: if isSignedIn() && isValidUsernameKey(usernameLower)
+        && isValidUsernameClaim(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidUsernameKey(usernameLower)
+        && existing().uid == request.auth.uid;
+    }
+
+    match /friendRequests/{pairId} {
+      allow get: if isSignedIn() && isValidPairId(pairId)
+        && (resource == null || request.auth.uid in existing().participants);
+      allow list: if isSignedIn()
+        && request.auth.uid in existing().participants
+        && request.query.limit <= 50;
+      allow create: if isSignedIn() && isValidPairId(pairId)
+        && isValidFriendRequest(incoming(), pairId)
+        && incoming().fromUid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidPairId(pairId)
+        && isValidFriendRequest(incoming(), pairId)
+        && existing().status == 'pending'
+        && existing().toUid == request.auth.uid
+        && incoming().status in ['accepted', 'rejected']
+        && incoming().pairId == existing().pairId
+        && incoming().participants == existing().participants
+        && incoming().fromUid == existing().fromUid
+        && incoming().toUid == existing().toUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidPairId(pairId)
+        && request.auth.uid in existing().participants;
+    }
+
+    match /chats/{chatId} {
+      allow get: if isSignedIn() && isValidPairId(chatId)
+        && (resource == null || (request.auth.uid in existing().participants && isAcceptedFriend(chatId)));
+      allow list: if isSignedIn()
+        && request.auth.uid in existing().participants
+        && request.query.limit <= 50;
+      allow create: if isSignedIn() && isValidPairId(chatId)
+        && isValidPrivateChat(incoming(), chatId)
+        && request.auth.uid in incoming().participants
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAcceptedFriend(chatId);
+      allow update: if isSignedIn() && isValidPairId(chatId)
+        && isValidPrivateChat(incoming(), chatId)
+        && request.auth.uid in existing().participants
+        && incoming().chatId == existing().chatId
+        && incoming().participants == existing().participants
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['lastMessageText', 'lastMessageAt', 'updatedAt'])
+        && isAcceptedFriend(chatId);
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow get: if isSignedIn() && isValidPairId(chatId) && isValidId(messageId)
+          && request.auth.uid in existing().participants
+          && isAcceptedFriend(chatId);
+        allow list: if isSignedIn()
+          && request.auth.uid in resource.data.participants
+          && request.query.limit <= 100;
+        allow create: if isSignedIn() && isValidPairId(chatId) && isValidId(messageId)
+          && isValidPrivateChatMessage(incoming(), chatId)
+          && incoming().createdAt == request.time
+          && isAcceptedFriend(chatId)
+          && existsAfter(/databases/$(database)/documents/chats/$(chatId));
+        allow update, delete: if false;
+      }
+    }
+
+    match /watchRooms/{roomId} {
+      allow get: if isSignedIn() && isValidId(roomId);
+      allow list: if false;
+      allow create: if isSignedIn() && isValidId(roomId)
+        && isValidWatchRoom(incoming(), roomId)
+        && incoming().hostUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidId(roomId)
+        && isValidWatchRoom(incoming(), roomId)
+        && incoming().roomId == existing().roomId
+        && incoming().hostUid == existing().hostUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'mediaType', 'tmdbId', 'imdbId', 'posterPath', 'season', 'episode',
+          'serverGroup', 'serverIdx', 'serverLabel', 'serverUrl',
+          'isPlaying', 'positionSeconds', 'durationSeconds', 'playbackUpdatedAtMs',
+          'lastUpdatedByUid', 'lastUpdatedByName', 'updatedAt'
+        ]);
+      allow delete: if isSignedIn() && isValidId(roomId)
+        && existing().hostUid == request.auth.uid;
+
+      match /participants/{uid} {
+        allow get: if isSignedIn() && isValidId(roomId) && isValidId(uid);
+        allow list: if isSignedIn() && resource.data.roomId == roomId && request.query.limit <= 50;
+        allow create: if isOwner(uid) && isValidId(roomId) && isValidId(uid)
+          && isValidWatchParticipant(incoming(), roomId, uid)
+          && incoming().joinedAt == request.time
+          && incoming().lastSeenAt == request.time
+          && exists(/databases/$(database)/documents/watchRooms/$(roomId));
+        allow update: if isOwner(uid) && isValidId(roomId) && isValidId(uid)
+          && isValidWatchParticipant(incoming(), roomId, uid)
+          && incoming().roomId == existing().roomId
+          && incoming().uid == existing().uid
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().lastSeenAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['username', 'displayName', 'photoUrl', 'peerId', 'micActive', 'lastSeenAt']);
+        allow delete: if isOwner(uid) && isValidId(roomId) && isValidId(uid);
+      }
+
+      match /messages/{messageId} {
+        allow get: if isSignedIn() && isValidId(roomId) && isValidId(messageId);
+        allow list: if isSignedIn() && resource.data.roomId == roomId && request.query.limit <= 100;
+        allow create: if isSignedIn() && isValidId(roomId) && isValidId(messageId)
+          && isValidWatchMessage(incoming(), roomId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/watchRooms/$(roomId));
+        allow update, delete: if false;
+      }
+    }
+  }
+}

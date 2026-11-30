@@ -1,0 +1,221 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  html,
+  body {
+    background-color: #0b0b0d;
+    color: #f4f4f6;
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    overflow-x: hidden;
+    scroll-behavior: smooth;
+  }
+}
+
+.font-display {
+  font-family: 'Bebas Neue', 'Plus Jakarta Sans', sans-serif;
+}
+
+.font-mono-nums {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.text-balance {
+  text-wrap: balance;
+}
+
+@keyframes pulseSkeleton {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+
+.skeleton-shimmer {
+  animation: pulseSkeleton 1.6s ease-in-out infinite;
+}
+
+/* Intro cinematográfica BY MONTA */
+#intro-overlay {
+  background: radial-gradient(circle at 50% 52%, #130406 0%, #070507 48%, #040406 100%);
+  transition: opacity 0.7s cubic-bezier(0.22, 1, 0.36, 1);
+}
+#intro-overlay.intro-exiting {
+  opacity: 0;
+  pointer-events: none;
+}
+#intro-overlay.intro-exiting .intro-lockup {
+  transform: scale(1.09);
+  transition: transform 0.7s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.intro-beam {
+  position: absolute;
+  inset: -35%;
+  pointer-events: none;
+  will-change: transform, opacity;
+}
+.intro-beam-left {
+  background: radial-gradient(ellipse 56% 32% at 24% 26%, rgba(215, 16, 28, 0.44), transparent 72%);
+  transform: rotate(-16deg);
+  animation: introBeamLeft 3.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+.intro-beam-right {
+  background: radial-gradient(ellipse 52% 34% at 78% 78%, rgba(229, 9, 20, 0.36), transparent 72%);
+  transform: rotate(-14deg);
+  animation: introBeamRight 3.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+.intro-center-halo {
+  background: radial-gradient(circle, rgba(229, 9, 20, 0.52) 0%, rgba(185, 10, 20, 0.22) 42%, transparent 72%);
+  filter: blur(30px);
+  animation: introHaloBloom 3s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+.intro-flare-line {
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(229, 9, 20, 0.25) 25%,
+    rgba(255, 125, 125, 0.85) 50%,
+    rgba(229, 9, 20, 0.25) 75%,
+    transparent 100%
+  );
+  box-shadow: 0 0 18px rgba(229, 9, 20, 0.75);
+  animation: introFlareSweep 2.4s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+.intro-lockup {
+  animation: introLockupReveal 3.1s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+.intro-spider-emblem {
+  mix-blend-mode: screen;
+  filter: drop-shadow(0 0 16px rgba(229, 9, 20, 0.72)) drop-shadow(0 0 8px rgba(255, 255, 255, 0.35));
+  animation: introSpiderRise 2.6s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+.intro-wordmark-svg {
+  filter: drop-shadow(0 0 30px rgba(229, 9, 20, 0.85)) drop-shadow(0 0 10px rgba(229, 9, 20, 0.55));
+}
+.intro-sheen {
+  animation: introTextSheen 1.6s cubic-bezier(0.22, 1, 0.36, 1) 0.55s forwards;
+}
+
+@keyframes introBeamLeft {
+  0% {
+    opacity: 0;
+    transform: rotate(-16deg) translate(-6%, -6%) scale(0.92);
+  }
+  35% {
+    opacity: 0.95;
+  }
+  100% {
+    opacity: 0.75;
+    transform: rotate(-14deg) translate(3%, 2%) scale(1.06);
+  }
+}
+@keyframes introBeamRight {
+  0% {
+    opacity: 0;
+    transform: rotate(-14deg) translate(6%, 6%) scale(0.92);
+  }
+  40% {
+    opacity: 0.9;
+  }
+  100% {
+    opacity: 0.7;
+    transform: rotate(-12deg) translate(-2%, -2%) scale(1.06);
+  }
+}
+@keyframes introHaloBloom {
+  0% {
+    opacity: 0;
+    transform: scale(0.55);
+  }
+  32% {
+    opacity: 0.95;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0.8;
+    transform: scale(1.18);
+  }
+}
+@keyframes introFlareSweep {
+  0% {
+    opacity: 0;
+    transform: scaleX(0.05);
+  }
+  30% {
+    opacity: 0.9;
+    transform: scaleX(1);
+  }
+  70% {
+    opacity: 0.35;
+    transform: scaleX(1.15);
+  }
+  100% {
+    opacity: 0;
+    transform: scaleX(1.25);
+  }
+}
+@keyframes introLockupReveal {
+  0% {
+    opacity: 0;
+    transform: scale(0.84);
+  }
+  28% {
+    opacity: 1;
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1.05);
+  }
+}
+@keyframes introSpiderRise {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.82);
+  }
+  35% {
+    opacity: 0.95;
+    transform: translateY(0) scale(1);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(-2px) scale(1.03);
+  }
+}
+@keyframes introTextSheen {
+  0% {
+    transform: translateX(-140%);
+  }
+  100% {
+    transform: translateX(140%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .intro-beam-left,
+  .intro-beam-right,
+  .intro-center-halo,
+  .intro-flare-line,
+  .intro-lockup,
+  .intro-spider-emblem,
+  .intro-sheen {
+    animation: none !important;
+  }
+}

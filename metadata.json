@@ -1,0 +1,6 @@
+{
+  "name": "BY_MONTA",
+  "description": "Plataforma cinematográfica de películas, series y anime con cuentas Firebase, favoritos, historial exacto, amigos, chat privado y salas Watch2Together sincronizadas.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
