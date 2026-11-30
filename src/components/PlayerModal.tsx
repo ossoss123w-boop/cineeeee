@@ -17,7 +17,6 @@ import {
 } from 'lucide-react';
 import {
   PROVEEDORES,
-  PROVEEDOR_DEFECTO,
   findProviderByGroupAndIdx,
   getProviderById,
   getProviderLocation,
@@ -144,6 +143,7 @@ export function PlayerModal({
 
   // Watch2Together room state
   const [roomDoc, setRoomDoc] = useState<WatchRoomDoc | null>(null);
+  const [roomNotFound, setRoomNotFound] = useState(false);
   const [participants, setParticipants] = useState<WatchRoomParticipant[]>([]);
   const [roomMessages, setRoomMessages] = useState<WatchRoomMessage[]>([]);
   const [roomChatText, setRoomChatText] = useState('');
@@ -152,8 +152,10 @@ export function PlayerModal({
 
   // Refs for <video> and loop prevention
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const roomChatEndRef = useRef<HTMLDivElement | null>(null);
   const isApplyingRemoteSyncRef = useRef<boolean>(false);
   const remoteSyncTimerRef = useRef<number | null>(null);
+  const lastLocalBroadcastMsRef = useRef<number>(0);
   const lastHistorySaveRef = useRef<number>(0);
   const resumeAppliedRef = useRef<boolean>(false);
   const peerRef = useRef<Peer | null>(null);
@@ -311,14 +313,28 @@ export function PlayerModal({
   // Subscribe to Firestore Watch2Together room, participants & chat
   useEffect(() => {
     if (!roomId || !user || !user.emailVerified) return;
+    setRoomNotFound(false);
 
     const unsubRoom = subscribeWatchRoom(roomId, (room) => {
-      if (!room) return;
+      if (!room) {
+        setRoomNotFound(true);
+        return;
+      }
+      setRoomNotFound(false);
       setRoomDoc(room);
       setTipo(room.mediaType);
       setTmdbId(room.tmdbId);
       setTitulo(room.title);
       if (room.imdbId) setImdbId(room.imdbId);
+
+      // Skip stale self-echoes when a newer local control update already ran
+      if (
+        room.lastUpdatedByUid === user.uid &&
+        room.playbackUpdatedAtMs < lastLocalBroadcastMsRef.current
+      ) {
+        return;
+      }
+
       applyRemoteRoomState({
         isPlaying: room.isPlaying,
         positionSeconds: room.positionSeconds,
@@ -344,8 +360,14 @@ export function PlayerModal({
       unsubRoom();
       unsubPart();
       unsubMsgs();
+      if (remoteSyncTimerRef.current) window.clearTimeout(remoteSyncTimerRef.current);
     };
   }, [roomId, user]);
+
+  // Auto-scroll Watch2Together chat
+  useEffect(() => {
+    roomChatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [roomMessages.length]);
 
   // PeerJS initialization for Watch2Together backup sync + optional WebRTC voice
   useEffect(() => {
@@ -510,6 +532,7 @@ export function PlayerModal({
     episode?: number;
   }) => {
     const nowMs = Date.now();
+    lastLocalBroadcastMsRef.current = nowMs;
     const nextGroup = patch.serverGroup ?? serverGroup;
     const nextIdx = patch.serverIdx ?? serverIdx;
     const nextSeason = patch.season ?? temporada;
@@ -822,7 +845,23 @@ export function PlayerModal({
         <div className={`${isWatchRoom ? 'lg:col-span-9' : ''} flex flex-col`}>
           {/* Player Stage */}
           <div className="relative w-full bg-black h-[46vh] min-h-[260px] sm:h-[58vh] lg:h-[62vh]">
-            {serverGroup === 'direct' && activeDirectUrl ? (
+            {roomNotFound ? (
+              <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center space-y-3">
+                <p className="text-base font-bold text-white">
+                  Esta sala Watch2Together no existe o fue cerrada.
+                </p>
+                <p className="text-xs text-zinc-400">
+                  Pide un nuevo enlace de invitación o crea otra sala desde el catálogo.
+                </p>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-4 py-2 rounded-xl bg-white hover:bg-zinc-200 text-black text-xs font-semibold"
+                >
+                  Volver al catálogo
+                </button>
+              </div>
+            ) : serverGroup === 'direct' && activeDirectUrl ? (
               <video
                 ref={videoRef}
                 src={activeDirectUrl}
@@ -833,13 +872,23 @@ export function PlayerModal({
                   if (vid.duration && Number.isFinite(vid.duration)) {
                     setDurationSeconds(vid.duration);
                   }
-                  const resumeTarget = roomDoc ? roomDoc.positionSeconds : target?.resumeSeconds || 0;
-                  if (!resumeAppliedRef.current && resumeTarget > 0) {
+                  const liveRoomTarget = roomDoc
+                    ? roomDoc.positionSeconds +
+                      (roomDoc.isPlaying
+                        ? Math.max(0, (Date.now() - (roomDoc.playbackUpdatedAtMs || Date.now())) / 1000)
+                        : 0)
+                    : target?.resumeSeconds || 0;
+                  if (!resumeAppliedRef.current) {
                     resumeAppliedRef.current = true;
                     runWithRemoteSyncGuard(() => {
-                      vid.currentTime = resumeTarget;
+                      if (liveRoomTarget > 0) {
+                        vid.currentTime = liveRoomTarget;
+                        setDisplayClockSec(liveRoomTarget);
+                      }
+                      if (roomDoc?.isPlaying && vid.paused) {
+                        vid.play().catch(() => {});
+                      }
                     });
-                    setDisplayClockSec(resumeTarget);
                   }
                 }}
                 onPlay={(e) => {
@@ -1142,6 +1191,7 @@ export function PlayerModal({
                   </div>
                 ))
               )}
+              <div ref={roomChatEndRef} />
             </div>
 
             <form onSubmit={handleSendRoomChat} className="p-3 border-t border-white/10 flex items-center gap-2">

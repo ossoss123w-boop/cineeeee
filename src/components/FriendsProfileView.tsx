@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { User } from 'firebase/auth';
 import { Check, MessageSquare, Search, Send, Tv, UserMinus, UserPlus, Users, X } from 'lucide-react';
 import {
@@ -76,6 +76,7 @@ export function FriendsProfileView({
   const [chatInput, setChatInput] = useState('');
   const [sendingMsg, setSendingMsg] = useState(false);
   const [invitingWatch, setInvitingWatch] = useState(false);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (profile) {
@@ -196,6 +197,10 @@ export function FriendsProfileView({
       if (unsub) unsub();
     };
   }, [user, isVerified, selectedFriend, relationByUid]);
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [chatMessages.length, selectedFriend?.uid]);
 
   if (!user) {
     return (
@@ -465,10 +470,10 @@ export function FriendsProfileView({
 
             <button
               type="submit"
-              disabled={savingProfile}
+              disabled={savingProfile || !profile}
               className="w-full py-2.5 px-4 rounded-xl bg-white hover:bg-zinc-200 text-black text-sm font-semibold transition-colors disabled:opacity-50"
             >
-              {savingProfile ? 'Guardando...' : 'Guardar perfil público'}
+              {!profile ? 'Cargando perfil...' : savingProfile ? 'Guardando...' : 'Guardar perfil público'}
             </button>
           </form>
 
@@ -795,6 +800,7 @@ export function FriendsProfileView({
                     );
                   })
                 )}
+                <div ref={chatEndRef} />
               </div>
 
               <form onSubmit={handleSendChat} className="p-3 border-t border-white/10 flex items-center gap-2 bg-zinc-900/50">

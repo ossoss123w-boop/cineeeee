@@ -49,8 +49,14 @@ function clampString(val: unknown, max: number): string {
   return typeof val === 'string' ? val.trim().slice(0, max) : '';
 }
 
+function clampNum(val: unknown, min: number, max: number, fallback = 0): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
 function buildDefaultUsername(user: User, preferred?: string): string {
-  const candidate = normalizeUsername(preferred || '');
+  const candidate = normalizeUsername(preferred || user.displayName || '');
   if (isValidUsername(candidate)) return candidate;
   const emailBase = (user.email || 'usuario').split('@')[0].replace(/[^a-zA-Z0-9_.-]/g, '');
   const base = (emailBase || 'usuario').slice(0, 14);
@@ -97,20 +103,15 @@ export async function ensureUserProfile(user: User, preferredUsername?: string):
   // Reserve a unique username
   let username = buildDefaultUsername(user, preferredUsername);
   let usernameLower = username.toLowerCase();
-  for (let attempt = 0; attempt < 5; attempt += 1) {
+  for (let attempt = 0; attempt < 6; attempt += 1) {
     try {
       const claimSnap = await getDoc(doc(firestore, 'usernames', usernameLower));
       if (!claimSnap.exists() || claimSnap.data()?.uid === user.uid) {
         break;
       }
-      if (attempt === 0 && preferredUsername) {
-        // Preferred username explicitly requested during signup is taken
-        throw new Error('username-taken');
-      }
       username = `${username.slice(0, 18)}_${Math.floor(100 + Math.random() * 900)}`;
       usernameLower = username.toLowerCase();
     } catch (err) {
-      if (err instanceof Error && err.message === 'username-taken') throw err;
       handleFirestoreError(err, OperationType.GET, `usernames/${usernameLower}`);
     }
   }
@@ -293,12 +294,12 @@ export async function setSavedMediaItem(
     }
     const payload = {
       uid,
-      id: Number(item.id),
+      id: clampNum(item.id, 1, 999999999, 1),
       media_type: mediaType,
       title: clampString(item.title || item.name || item.original_title || 'Sin título', 200) || 'Sin título',
       poster_path: clampString(item.poster_path || '', 300),
       backdrop_path: clampString(item.backdrop_path || '', 300),
-      vote_average: Math.min(10, Math.max(0, Number(item.vote_average || 0))),
+      vote_average: clampNum(item.vote_average, 0, 10, 0),
       release_date: clampString(item.release_date || item.first_air_date || '', 30),
       overview: clampString(item.overview || '', 1200),
       original_language: clampString(item.original_language || '', 16),
@@ -358,22 +359,22 @@ export async function upsertWatchHistory(
   const path = `users/${uid}/history/${itemKey}`;
   const ref = doc(firestore, 'users', uid, 'history', itemKey);
 
-  const pos = Math.max(0, Math.min(86400, Math.floor(entry.positionSeconds || 0)));
-  const dur = Math.max(0, Math.min(86400, Math.floor(entry.durationSeconds || 0)));
+  const pos = Math.floor(clampNum(entry.positionSeconds, 0, 86400, 0));
+  const dur = Math.floor(clampNum(entry.durationSeconds, 0, 86400, 0));
   const pct = dur > 0 ? Math.min(100, Math.max(0, Math.round((pos / dur) * 100))) : 0;
 
   try {
     await setDoc(ref, {
       uid,
-      id: Number(entry.id),
+      id: clampNum(entry.id, 1, 999999999, 1),
       media_type: entry.media_type,
       title: clampString(entry.title || 'Sin título', 200) || 'Sin título',
       poster_path: clampString(entry.poster_path || '', 300),
       backdrop_path: clampString(entry.backdrop_path || '', 300),
-      vote_average: Math.min(10, Math.max(0, Number(entry.vote_average || 0))),
+      vote_average: clampNum(entry.vote_average, 0, 10, 0),
       release_date: clampString(entry.release_date || '', 30),
-      lastSeason: Math.max(1, Math.min(200, Number(entry.lastSeason || 1))),
-      lastEpisode: Math.max(1, Math.min(5000, Number(entry.lastEpisode || 1))),
+      lastSeason: Math.floor(clampNum(entry.lastSeason, 1, 200, 1)),
+      lastEpisode: Math.floor(clampNum(entry.lastEpisode, 1, 5000, 1)),
       positionSeconds: pos,
       durationSeconds: dur,
       progressPercent: pct,
@@ -722,18 +723,18 @@ export async function createWatchRoom(input: {
       hostName: clampString(input.hostName, 50) || 'Anfitrión',
       title: clampString(input.title, 200) || 'Sala Watch2Together',
       mediaType: input.mediaType,
-      tmdbId: Math.max(0, Number(input.tmdbId || 0)),
+      tmdbId: Math.floor(clampNum(input.tmdbId, 0, 999999999, 0)),
       imdbId: clampString(input.imdbId, 32),
       posterPath: clampString(input.posterPath, 300),
-      season: Math.max(1, Number(input.season || 1)),
-      episode: Math.max(1, Number(input.episode || 1)),
+      season: Math.floor(clampNum(input.season, 1, 200, 1)),
+      episode: Math.floor(clampNum(input.episode, 1, 5000, 1)),
       serverGroup: input.serverGroup,
-      serverIdx: Math.max(0, Number(input.serverIdx || 0)),
+      serverIdx: Math.floor(clampNum(input.serverIdx, 0, 50, 0)),
       serverLabel: clampString(input.serverLabel, 80) || 'VidLink',
       serverUrl: sanitizeHttpUrl(input.serverUrl),
       isPlaying: false,
-      positionSeconds: Math.max(0, Number(input.positionSeconds || 0)),
-      durationSeconds: Math.max(0, Number(input.durationSeconds || 0)),
+      positionSeconds: clampNum(input.positionSeconds, 0, 86400, 0),
+      durationSeconds: clampNum(input.durationSeconds, 0, 86400, 0),
       playbackUpdatedAtMs: Date.now(),
       lastUpdatedByUid: input.hostUid,
       lastUpdatedByName: clampString(input.hostName, 50) || 'Anfitrión',
@@ -805,24 +806,24 @@ export async function updateWatchRoomState(
 
   if (patch.title !== undefined) safePatch.title = clampString(patch.title, 200) || 'Sala Watch2Together';
   if (patch.mediaType !== undefined) safePatch.mediaType = patch.mediaType;
-  if (patch.tmdbId !== undefined) safePatch.tmdbId = Math.max(0, Number(patch.tmdbId));
+  if (patch.tmdbId !== undefined) safePatch.tmdbId = Math.floor(clampNum(patch.tmdbId, 0, 999999999, 0));
   if (patch.imdbId !== undefined) safePatch.imdbId = clampString(patch.imdbId, 32);
   if (patch.posterPath !== undefined) safePatch.posterPath = clampString(patch.posterPath, 300);
-  if (patch.season !== undefined) safePatch.season = Math.max(1, Number(patch.season));
-  if (patch.episode !== undefined) safePatch.episode = Math.max(1, Number(patch.episode));
+  if (patch.season !== undefined) safePatch.season = Math.floor(clampNum(patch.season, 1, 200, 1));
+  if (patch.episode !== undefined) safePatch.episode = Math.floor(clampNum(patch.episode, 1, 5000, 1));
   if (patch.serverGroup !== undefined) safePatch.serverGroup = patch.serverGroup;
-  if (patch.serverIdx !== undefined) safePatch.serverIdx = Math.max(0, Number(patch.serverIdx));
-  if (patch.serverLabel !== undefined) safePatch.serverLabel = clampString(patch.serverLabel, 80);
+  if (patch.serverIdx !== undefined) safePatch.serverIdx = Math.floor(clampNum(patch.serverIdx, 0, 50, 0));
+  if (patch.serverLabel !== undefined) safePatch.serverLabel = clampString(patch.serverLabel, 80) || 'VidLink';
   if (patch.serverUrl !== undefined) safePatch.serverUrl = sanitizeHttpUrl(patch.serverUrl);
   if (patch.isPlaying !== undefined) safePatch.isPlaying = Boolean(patch.isPlaying);
   if (patch.positionSeconds !== undefined) {
-    safePatch.positionSeconds = Math.max(0, Math.min(86400, Number(patch.positionSeconds)));
+    safePatch.positionSeconds = clampNum(patch.positionSeconds, 0, 86400, 0);
   }
   if (patch.durationSeconds !== undefined) {
-    safePatch.durationSeconds = Math.max(0, Math.min(86400, Number(patch.durationSeconds)));
+    safePatch.durationSeconds = clampNum(patch.durationSeconds, 0, 86400, 0);
   }
   if (patch.playbackUpdatedAtMs !== undefined) {
-    safePatch.playbackUpdatedAtMs = Number(patch.playbackUpdatedAtMs);
+    safePatch.playbackUpdatedAtMs = clampNum(patch.playbackUpdatedAtMs, 0, Number.MAX_SAFE_INTEGER, Date.now());
   }
 
   try {
