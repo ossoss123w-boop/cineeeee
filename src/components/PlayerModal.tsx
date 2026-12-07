@@ -5,9 +5,11 @@ import Peer, { type DataConnection, type MediaConnection } from 'peerjs';
 import {
   ArrowLeft,
   Captions,
+  ChevronDown,
   Copy,
   Film,
   Link2,
+  Loader2,
   Mic,
   MicOff,
   Pause,
@@ -181,6 +183,10 @@ export function PlayerModal({
   >({});
   const [resolvedTrackSrc, setResolvedTrackSrc] = useState<string>('');
   const [resolvingWorkerPreset, setResolvingWorkerPreset] = useState<boolean>(false);
+  const [showManualDirectForm, setShowManualDirectForm] = useState<boolean>(false);
+  const [autoFallbackNotice, setAutoFallbackNotice] = useState<string>('');
+  const [embedSubLangOverride, setEmbedSubLangOverride] = useState<'es' | 'ar' | ''>('');
+  const autoExtractKeyRef = useRef<string>('');
 
   // HLS quality & resolution state
   const [hlsQualities, setHlsQualities] = useState<Html5QualityOption[]>([]);
@@ -355,8 +361,12 @@ export function PlayerModal({
   const activeIframeUrl = useMemo(() => {
     if (serverGroup === 'direct' || !activeProvider || !tmdbId) return '';
     if (activeProvider.requiresImdb && !imdbId) return '';
-    return resolveProviderUrl(activeProvider, tipo, tmdbId, temporada, episodio, imdbId);
-  }, [serverGroup, activeProvider, tmdbId, tipo, temporada, episodio, imdbId]);
+    const base = resolveProviderUrl(activeProvider, tipo, tmdbId, temporada, episodio, imdbId);
+    if (embedSubLangOverride === 'ar' && activeProvider.id === 'vidsrc-sh') {
+      return base.replace('ds_lang=es', 'ds_lang=ar');
+    }
+    return base;
+  }, [serverGroup, activeProvider, tmdbId, tipo, temporada, episodio, imdbId, embedSubLangOverride]);
 
   const activeServerLabel =
     serverGroup === 'direct'
@@ -1044,67 +1054,179 @@ export function PlayerModal({
     return () => window.removeEventListener('keydown', onKey);
   }, [isOpen, handleTogglePlayPause, handleSeekDelta]);
 
+  // Extract stream + ES/AR subtitle via Cloudflare Worker /api/html5 with seamless Embed fallback
+  const extractHtml5Preset = useCallback(
+    async (
+      presetIdx: number,
+      opts: { allowFallback: boolean; seasonOverride?: number; episodeOverride?: number }
+    ) => {
+      if (!tmdbId) return;
+      const preset = getHtml5PresetByIdx(presetIdx);
+      const targetSeason = opts.seasonOverride ?? temporada;
+      const targetEp = opts.episodeOverride ?? episodio;
+
+      setResolvingWorkerPreset(true);
+      setAutoFallbackNotice('');
+      try {
+        const workerRes = await resolveWorkerHtml5Source({
+          tipo,
+          tmdbId,
+          season: targetSeason,
+          episode: targetEp,
+          imdbId,
+          mode: preset.modeKey,
+        });
+
+        if (workerRes && workerRes.status === 'ready' && workerRes.videoUrl) {
+          const nextSub = preset.subtitleEnabled ? workerRes.subtitleUrl : '';
+          setServerGroup('direct');
+          setServerIdx(preset.serverIdx);
+          setEmbedSubLangOverride('');
+          setActiveDirectUrl(workerRes.videoUrl);
+          setActiveSubtitleUrl(nextSub);
+          setDirectUrlInput(workerRes.videoUrl);
+          setSubtitleUrlInput(nextSub);
+          setPresetStreams((prev) => ({
+            ...prev,
+            [preset.serverIdx]: { videoUrl: workerRes.videoUrl, subtitleUrl: nextSub },
+          }));
+          resumeAppliedRef.current = false;
+
+          broadcastRoomUpdate({
+            isPlaying: true,
+            positionSeconds: displayClockSec,
+            durationSeconds,
+            serverGroup: 'direct',
+            serverIdx: preset.serverIdx,
+            serverLabel: preset.nombre,
+            serverUrl: workerRes.videoUrl,
+            subtitleUrl: nextSub,
+            season: targetSeason,
+            episode: targetEp,
+          });
+          return;
+        }
+
+        const autoSub = preset.subtitleEnabled ? workerRes?.subtitleUrl || '' : '';
+        if (autoSub) {
+          setActiveSubtitleUrl(autoSub);
+          setSubtitleUrlInput(autoSub);
+        }
+
+        if (opts.allowFallback) {
+          const fallbackId =
+            workerRes?.fallbackProviderId ||
+            (preset.modeKey === 'dub-es' ? 'vidlink-es' : 'vidsrc-sh');
+          const loc = getProviderLocation(fallbackId);
+          let fallbackUrl = resolveProviderUrl(
+            loc.provider,
+            tipo,
+            tmdbId,
+            targetSeason,
+            targetEp,
+            imdbId
+          );
+          if (preset.modeKey === 'sub-ar' && loc.provider.id === 'vidsrc-sh') {
+            setEmbedSubLangOverride('ar');
+            fallbackUrl = fallbackUrl.replace('ds_lang=es', 'ds_lang=ar');
+          } else {
+            setEmbedSubLangOverride('');
+          }
+
+          setServerGroup(loc.serverGroup);
+          setServerIdx(loc.serverIdx);
+          setActiveDirectUrl('');
+          setAutoFallbackNotice(
+            `Sin enlace HTML5 directo disponible ahora para este título; reproduciendo respaldo ${loc.provider.nombre} automáticamente.`
+          );
+
+          broadcastRoomUpdate({
+            isPlaying: true,
+            positionSeconds: displayClockSec,
+            durationSeconds,
+            serverGroup: loc.serverGroup,
+            serverIdx: loc.serverIdx,
+            serverLabel: loc.provider.nombre,
+            serverUrl: fallbackUrl,
+            subtitleUrl: autoSub,
+            season: targetSeason,
+            episode: targetEp,
+          });
+        }
+      } finally {
+        setResolvingWorkerPreset(false);
+      }
+    },
+    [tmdbId, tipo, temporada, episodio, imdbId, displayClockSec, durationSeconds]
+  );
+
+  // Automatically extract stream when opening or entering an HTML5 room without stream URL
+  useEffect(() => {
+    if (!isOpen || !tmdbId || roomFull || roomNotFound) return;
+    if (serverGroup !== 'direct' || activeDirectUrl) return;
+    if (isWatchRoom && !roomDoc) return;
+
+    const reqKey = `${tmdbId}_${tipo}_${temporada}_${episodio}_${serverIdx}_${roomId || 'solo'}`;
+    if (autoExtractKeyRef.current === reqKey) return;
+    autoExtractKeyRef.current = reqKey;
+
+    void extractHtml5Preset(serverIdx, { allowFallback: true });
+  }, [
+    isOpen,
+    tmdbId,
+    tipo,
+    temporada,
+    episodio,
+    serverGroup,
+    serverIdx,
+    activeDirectUrl,
+    roomFull,
+    roomNotFound,
+    isWatchRoom,
+    roomDoc,
+    roomId,
+    extractHtml5Preset,
+  ]);
+
   // Select one of the 3 HTML5 Watch2Together servers (Sub ES / Sub AR / Dub ES)
   const handleSelectHtml5Preset = async (presetIdx: number) => {
     const preset = getHtml5PresetByIdx(presetIdx);
     setServerGroup('direct');
     setServerIdx(preset.serverIdx);
+    setAutoFallbackNotice('');
+    setEmbedSubLangOverride(preset.modeKey === 'sub-ar' ? 'ar' : '');
     resumeAppliedRef.current = false;
 
     const cached = presetStreams[preset.serverIdx];
-    let nextVideo = sanitizeHttpUrl(cached?.videoUrl || activeDirectUrl || directUrlInput);
-    let nextSub = sanitizeHttpUrl(
-      cached?.subtitleUrl || (preset.subtitleEnabled ? activeSubtitleUrl || subtitleUrlInput : '')
-    );
-
-    setResolvingWorkerPreset(true);
-    try {
-      const workerRes = await resolveWorkerHtml5Source({
-        tipo,
-        tmdbId,
-        season: temporada,
-        episode: episodio,
-        imdbId,
-        mode: preset.modeKey,
+    if (cached?.videoUrl) {
+      const nextSub = preset.subtitleEnabled ? cached.subtitleUrl : '';
+      setActiveDirectUrl(cached.videoUrl);
+      setActiveSubtitleUrl(nextSub);
+      setDirectUrlInput(cached.videoUrl);
+      setSubtitleUrlInput(nextSub);
+      broadcastRoomUpdate({
+        isPlaying,
+        positionSeconds: displayClockSec,
+        durationSeconds,
+        serverGroup: 'direct',
+        serverIdx: preset.serverIdx,
+        serverLabel: preset.nombre,
+        serverUrl: cached.videoUrl,
+        subtitleUrl: nextSub,
       });
-      if (workerRes?.videoUrl) {
-        nextVideo = workerRes.videoUrl;
-        nextSub = workerRes.subtitleUrl || nextSub;
-      }
-    } finally {
-      setResolvingWorkerPreset(false);
+      return;
     }
 
-    if (!preset.subtitleEnabled) {
-      nextSub = '';
-    }
-
-    setActiveDirectUrl(nextVideo);
-    setActiveSubtitleUrl(nextSub);
-    if (nextVideo) setDirectUrlInput(nextVideo);
-    setSubtitleUrlInput(nextSub);
-    if (nextVideo) {
-      setPresetStreams((prev) => ({
-        ...prev,
-        [preset.serverIdx]: { videoUrl: nextVideo, subtitleUrl: nextSub },
-      }));
-    }
-
-    broadcastRoomUpdate({
-      isPlaying,
-      positionSeconds: displayClockSec,
-      durationSeconds,
-      serverGroup: 'direct',
-      serverIdx: preset.serverIdx,
-      serverLabel: preset.nombre,
-      serverUrl: nextVideo,
-      subtitleUrl: nextSub,
-    });
+    setActiveDirectUrl('');
+    autoExtractKeyRef.current = `${tmdbId}_${tipo}_${temporada}_${episodio}_${preset.serverIdx}_${roomId || 'solo'}`;
+    await extractHtml5Preset(preset.serverIdx, { allowFallback: true });
   };
 
   const handleSelectEmbedServer = (provId: string) => {
     const loc = getProviderLocation(provId);
     const nextUrl = resolveProviderUrl(loc.provider, tipo, tmdbId, temporada, episodio, imdbId);
+    setAutoFallbackNotice('');
+    setEmbedSubLangOverride('');
     setServerGroup(loc.serverGroup);
     setServerIdx(loc.serverIdx);
     broadcastRoomUpdate({
@@ -1503,18 +1625,48 @@ export function PlayerModal({
             ) : serverGroup === 'direct' && !activeDirectUrl ? (
               <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center bg-gradient-to-b from-[#12131d] to-black space-y-4">
                 <div className="w-12 h-12 rounded-2xl bg-[#e50914]/20 border border-[#e50914]/40 flex items-center justify-center">
-                  <Film className="w-6 h-6 text-[#e50914]" />
+                  {resolvingWorkerPreset ? (
+                    <Loader2 className="w-6 h-6 text-[#e50914] animate-spin" />
+                  ) : (
+                    <Film className="w-6 h-6 text-[#e50914]" />
+                  )}
                 </div>
-                <div className="space-y-1 max-w-lg">
+                <div className="space-y-1.5 max-w-lg">
                   <p className="text-sm sm:text-base font-bold text-white">
-                    {activeHtml5Preset.nombre} — Reproductor Sincronizado
+                    {activeHtml5Preset.nombre}
                   </p>
                   <p className="text-xs text-zinc-400">
                     {resolvingWorkerPreset
-                      ? 'Conectando stream HTML5 de máxima calidad...'
-                      : 'Pega abajo la URL directa del vídeo (.mp4 / .m3u8 / .webm) para verlo al mismo segundo entre hasta 10 personas, o elige un servidor embed alternativo.'}
+                      ? 'Extrayendo automáticamente el stream HTML5 de máxima calidad y subtítulos...'
+                      : 'No se pudo obtener el stream HTML5 directo automáticamente.'}
                   </p>
                 </div>
+                {!resolvingWorkerPreset && (
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        autoExtractKeyRef.current = '';
+                        void extractHtml5Preset(serverIdx, { allowFallback: true });
+                      }}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#e50914] hover:bg-red-600 text-white text-xs font-bold transition-colors"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Reintentar extracción</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleSelectEmbedServer(
+                          activeHtml5Preset.modeKey === 'dub-es' ? 'vidlink-es' : 'vidsrc-sh'
+                        )
+                      }
+                      className="px-4 py-2 rounded-xl bg-white hover:bg-zinc-200 text-black text-xs font-bold transition-colors"
+                    >
+                      Abrir respaldo Embed
+                    </button>
+                  </div>
+                )}
               </div>
             ) : activeIframeUrl ? (
               <iframe
@@ -1713,42 +1865,73 @@ export function PlayerModal({
                 })}
               </div>
 
-              {/* Direct HTML5 Video + Subtitles Input Bar */}
-              <form
-                onSubmit={handleLoadDirectVideo}
-                className="grid grid-cols-1 md:grid-cols-12 gap-2 pt-1"
-              >
-                <input
-                  type="url"
-                  value={directUrlInput}
-                  onChange={(e) => setDirectUrlInput(e.target.value)}
-                  placeholder="URL del vídeo HTML5 (.mp4, .m3u8 HLS o .webm) en máxima calidad..."
-                  className={`${
-                    activeHtml5Preset.subtitleEnabled ? 'md:col-span-6' : 'md:col-span-9'
-                  } px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/15 text-xs text-white placeholder-zinc-500 focus:outline-none focus:ring-1 focus:ring-white/30`}
-                />
-                {activeHtml5Preset.subtitleEnabled && (
-                  <input
-                    type="url"
-                    value={subtitleUrlInput}
-                    onChange={(e) => setSubtitleUrlInput(e.target.value)}
-                    placeholder={
-                      activeHtml5Preset.modeKey === 'sub-ar'
-                        ? 'URL subtítulos Árabe (.vtt / .srt) opcional...'
-                        : 'URL subtítulos Español (.vtt / .srt) opcional...'
-                    }
-                    className="md:col-span-4 px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/15 text-xs text-white placeholder-zinc-500 focus:outline-none focus:ring-1 focus:ring-white/30"
-                  />
-                )}
+              {autoFallbackNotice && (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-400/25 text-xs text-amber-200">
+                  <span>{autoFallbackNotice}</span>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectHtml5Preset(serverGroup === 'direct' ? serverIdx : 0)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-400/20 hover:bg-amber-400/30 text-amber-100 font-semibold whitespace-nowrap"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>Reintentar HTML5</span>
+                  </button>
+                </div>
+              )}
+
+              {/* Collapsible Optional Manual Stream + Subtitle URL Override */}
+              <div className="pt-0.5">
                 <button
-                  type="submit"
-                  className={`${
-                    activeHtml5Preset.subtitleEnabled ? 'md:col-span-2' : 'md:col-span-3'
-                  } px-4 py-2 rounded-xl bg-white hover:bg-zinc-200 text-xs font-bold text-black whitespace-nowrap transition-colors`}
+                  type="button"
+                  onClick={() => setShowManualDirectForm((v) => !v)}
+                  className="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-400 hover:text-zinc-200 transition-colors"
                 >
-                  Cargar HTML5
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 transition-transform ${
+                      showManualDirectForm ? 'rotate-180' : ''
+                    }`}
+                  />
+                  <span>Enlace directo o subtítulo personalizado (opcional)</span>
                 </button>
-              </form>
+
+                {showManualDirectForm && (
+                  <form
+                    onSubmit={handleLoadDirectVideo}
+                    className="grid grid-cols-1 md:grid-cols-12 gap-2 pt-2.5"
+                  >
+                    <input
+                      type="url"
+                      value={directUrlInput}
+                      onChange={(e) => setDirectUrlInput(e.target.value)}
+                      placeholder="URL del vídeo HTML5 (.mp4, .m3u8 HLS o .webm)..."
+                      className={`${
+                        activeHtml5Preset.subtitleEnabled ? 'md:col-span-6' : 'md:col-span-9'
+                      } px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/15 text-xs text-white placeholder-zinc-500 focus:outline-none focus:ring-1 focus:ring-white/30`}
+                    />
+                    {activeHtml5Preset.subtitleEnabled && (
+                      <input
+                        type="url"
+                        value={subtitleUrlInput}
+                        onChange={(e) => setSubtitleUrlInput(e.target.value)}
+                        placeholder={
+                          activeHtml5Preset.modeKey === 'sub-ar'
+                            ? 'URL subtítulos Árabe (.vtt / .srt) opcional...'
+                            : 'URL subtítulos Español (.vtt / .srt) opcional...'
+                        }
+                        className="md:col-span-4 px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/15 text-xs text-white placeholder-zinc-500 focus:outline-none focus:ring-1 focus:ring-white/30"
+                      />
+                    )}
+                    <button
+                      type="submit"
+                      className={`${
+                        activeHtml5Preset.subtitleEnabled ? 'md:col-span-2' : 'md:col-span-3'
+                      } px-4 py-2 rounded-xl bg-white hover:bg-zinc-200 text-xs font-bold text-black whitespace-nowrap transition-colors`}
+                    >
+                      Cargar HTML5
+                    </button>
+                  </form>
+                )}
+              </div>
             </div>
 
             {/* Alternative Embed Servers */}
@@ -1824,13 +2007,23 @@ export function PlayerModal({
                       type="button"
                       onClick={() => {
                         setEpisodio(epNum);
-                        broadcastRoomUpdate({
-                          isPlaying,
-                          positionSeconds: 0,
-                          durationSeconds: 0,
-                          season: temporada,
-                          episode: epNum,
-                        });
+                        if (serverGroup === 'direct') {
+                          setActiveDirectUrl('');
+                          autoExtractKeyRef.current = '';
+                          void extractHtml5Preset(serverIdx, {
+                            allowFallback: true,
+                            seasonOverride: temporada,
+                            episodeOverride: epNum,
+                          });
+                        } else {
+                          broadcastRoomUpdate({
+                            isPlaying,
+                            positionSeconds: 0,
+                            durationSeconds: 0,
+                            season: temporada,
+                            episode: epNum,
+                          });
+                        }
                       }}
                       className={`px-2.5 py-1 rounded-md text-xs font-mono-nums shrink-0 ${
                         active

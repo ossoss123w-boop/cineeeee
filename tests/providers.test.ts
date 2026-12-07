@@ -3,6 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { HTML5_PRESETS, PROVEEDORES, getHtml5PresetByIdx, resolveProviderUrl } from '../src/config/providers.ts';
 import { sanitizeHttpUrl, sortedPairId, isValidUsername } from '../src/utils/security.ts';
+import {
+  assertSafePublicHttpUrl,
+  convertSrtTextToVtt,
+  extractMediaLinksFromText,
+  rewriteM3u8Manifest,
+} from '../worker/extractor.ts';
 
 test('index.html has CSP, no-referrer, and contains zero plaintext video provider domains or TMDB keys', () => {
   const html = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
@@ -59,6 +65,41 @@ test('HTML5 Watch2Together presets expose Sub ES, Sub AR, and Dub ES', () => {
   assert.equal(getHtml5PresetByIdx(1).subtitleEnabled, true);
   assert.equal(getHtml5PresetByIdx(2).modeKey, 'dub-es');
   assert.equal(getHtml5PresetByIdx(2).subtitleEnabled, false);
+});
+
+test('worker extractor blocks loopback/private SSRF targets and rewrites HLS + SRT cleanly', () => {
+  assert.equal(assertSafePublicHttpUrl('http://127.0.0.1:3000/secret'), null);
+  assert.equal(assertSafePublicHttpUrl('http://169.254.169.254/latest/meta-data'), null);
+  assert.equal(assertSafePublicHttpUrl('http://192.168.1.10/video.mp4'), null);
+  assert.equal(assertSafePublicHttpUrl('file:///etc/passwd'), null);
+  assert.ok(assertSafePublicHttpUrl('https://cdn.example.com/master.m3u8'));
+
+  const vtt = convertSrtTextToVtt('1\r\n00:00:01,500 --> 00:00:04,000\r\nHola mundo');
+  assert.ok(vtt.startsWith('WEBVTT\n\n'));
+  assert.ok(vtt.includes('00:00:01.500 --> 00:00:04.000'));
+
+  const rewritten = rewriteM3u8Manifest(
+    '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="/key.bin"\n720p/seg0.ts',
+    new URL('https://cdn.example.com/hls/master.m3u8'),
+    'https://cineeeee.ossoss123w.workers.dev',
+    'https://embed.example.com/'
+  );
+  assert.ok(
+    rewritten.includes(
+      'https://cineeeee.ossoss123w.workers.dev/api/proxy?url=https%3A%2F%2Fcdn.example.com%2Fhls%2F720p%2Fseg0.ts'
+    )
+  );
+  assert.ok(
+    rewritten.includes(
+      'URI="https://cineeeee.ossoss123w.workers.dev/api/proxy?url=https%3A%2F%2Fcdn.example.com%2Fkey.bin'
+    )
+  );
+
+  const extracted = extractMediaLinksFromText(
+    '<script>var cfg={"file":"https:\\/\\/edge.cdn.example\\/video\\/master.m3u8?t=1"};</script>',
+    new URL('https://player.example.com/e/1')
+  );
+  assert.deepEqual(extracted.streams, ['https://edge.cdn.example/video/master.m3u8?t=1']);
 });
 
 test('sortedPairId and username validation behave deterministically', () => {

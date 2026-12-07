@@ -15,7 +15,6 @@ import { WatchLobbyModal } from './components/WatchLobbyModal';
 import {
   HTML5_PRESETS,
   PROVEEDOR_DEFECTO,
-  resolveWorkerHtml5Source,
 } from './config/providers';
 import { getDefaultTmdbKey, getMediaType, getTitle, resolveImdbId, tmdbFetch } from './config/tmdb';
 import {
@@ -596,14 +595,6 @@ export default function App() {
     const episode = opts?.episode || 1;
     const imdbId = opts?.imdbId || (await resolveImdbId(mediaType, chosen.id, apiKey, tmdbLang));
     const defaultHtml5 = HTML5_PRESETS[0];
-    const workerHtml5 = await resolveWorkerHtml5Source({
-      tipo: mediaType,
-      tmdbId: chosen.id,
-      season,
-      episode,
-      imdbId,
-      mode: defaultHtml5.modeKey,
-    });
     const roomId = generateRoomCode();
     const title = getTitle(chosen);
 
@@ -622,8 +613,8 @@ export default function App() {
         serverGroup: 'direct',
         serverIdx: defaultHtml5.serverIdx,
         serverLabel: defaultHtml5.nombre,
-        serverUrl: workerHtml5?.videoUrl || '',
-        subtitleUrl: workerHtml5?.subtitleUrl || '',
+        serverUrl: '',
+        subtitleUrl: '',
         positionSeconds: 0,
         durationSeconds: 0,
       });

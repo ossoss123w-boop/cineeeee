@@ -76,6 +76,16 @@ export function getHtml5PresetByIdx(idx: number): Html5PresetConfig {
   return HTML5_PRESETS.find((p) => p.serverIdx === idx) || HTML5_PRESETS[0];
 }
 
+export interface Html5ExtractionResponse {
+  status: 'ready' | 'embed_fallback';
+  mode: 'sub-es' | 'sub-ar' | 'dub-es';
+  videoUrl: string;
+  subtitleUrl: string;
+  qualityLabel: string;
+  sourceName: string;
+  fallbackProviderId: string;
+}
+
 export async function resolveWorkerHtml5Source(params: {
   tipo: MediaType;
   tmdbId: number;
@@ -83,11 +93,15 @@ export async function resolveWorkerHtml5Source(params: {
   episode: number;
   imdbId?: string;
   mode: 'sub-es' | 'sub-ar' | 'dub-es';
-}): Promise<{ videoUrl: string; subtitleUrl: string } | null> {
+}): Promise<Html5ExtractionResponse | null> {
+  if (!params.tmdbId) return null;
   const worker = getWorkerProxyBase();
-  if (!worker || !params.tmdbId) return null;
+  const baseEndpoint = worker
+    ? `${worker.replace(/\/+$/, '')}/api/html5`
+    : `${window.location.origin}/api/html5`;
+
   try {
-    const url = new URL(`${worker.replace(/\/+$/, '')}/html5`);
+    const url = new URL(baseEndpoint);
     url.searchParams.set('type', params.tipo);
     url.searchParams.set('tmdb', String(params.tmdbId));
     url.searchParams.set('s', String(params.season));
@@ -96,11 +110,19 @@ export async function resolveWorkerHtml5Source(params: {
     if (params.imdbId) url.searchParams.set('imdb', params.imdbId);
     const res = await fetch(url.toString());
     if (!res.ok) return null;
-    const data = (await res.json()) as { videoUrl?: string; subtitleUrl?: string };
+    const data = (await res.json()) as Partial<Html5ExtractionResponse>;
     const videoUrl = sanitizeHttpUrl(data.videoUrl || '');
     const subtitleUrl = sanitizeHttpUrl(data.subtitleUrl || '');
-    if (!videoUrl) return null;
-    return { videoUrl, subtitleUrl };
+    return {
+      status: data.status === 'ready' && videoUrl ? 'ready' : 'embed_fallback',
+      mode: params.mode,
+      videoUrl,
+      subtitleUrl,
+      qualityLabel: data.qualityLabel || 'Máx. calidad',
+      sourceName: data.sourceName || 'Extractor HTML5',
+      fallbackProviderId:
+        data.fallbackProviderId || (params.mode === 'dub-es' ? 'vidlink-es' : 'vidsrc-sh'),
+    };
   } catch {
     return null;
   }
