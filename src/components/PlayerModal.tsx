@@ -1,29 +1,39 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { User } from 'firebase/auth';
+import Hls from 'hls.js';
 import Peer, { type DataConnection, type MediaConnection } from 'peerjs';
 import {
   ArrowLeft,
+  Captions,
   Copy,
+  Film,
   Link2,
   Mic,
   MicOff,
   Pause,
   Play,
+  RefreshCw,
   RotateCcw,
   RotateCw,
   Send,
+  Sparkles,
   Tv,
   Users,
+  Volume2,
 } from 'lucide-react';
 import {
+  HTML5_PRESETS,
   PROVEEDORES,
   findProviderByGroupAndIdx,
+  getHtml5PresetByIdx,
   getProviderById,
   getProviderLocation,
   resolveProviderUrl,
+  resolveWorkerHtml5Source,
 } from '../config/providers';
 import { resolveImdbId, tmdbFetch } from '../config/tmdb';
 import {
+  MAX_WATCH_ROOM_PARTICIPANTS,
   leaveWatchParticipant,
   sendWatchRoomMessage,
   subscribeWatchParticipants,
@@ -80,6 +90,7 @@ interface PlayerModalProps {
     serverIdx: number;
     serverLabel: string;
     serverUrl: string;
+    subtitleUrl?: string;
     positionSeconds: number;
     durationSeconds: number;
   }) => Promise<void>;
@@ -92,12 +103,31 @@ interface PeerSyncPayload {
   positionSeconds: number;
   durationSeconds: number;
   playbackUpdatedAtMs: number;
+  syncSeq: number;
   serverGroup: ServerGroup;
   serverIdx: number;
   serverLabel: string;
   serverUrl: string;
+  subtitleUrl: string;
   season: number;
   episode: number;
+  actorName?: string;
+}
+
+interface Html5QualityOption {
+  levelIndex: number;
+  label: string;
+  height: number;
+}
+
+function convertSrtToVtt(srtText: string): string {
+  const clean = srtText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const withDots = clean.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
+  return `WEBVTT\n\n${withDots}`;
+}
+
+function isHlsStream(url: string): boolean {
+  return /\.m3u8(\?|$)/i.test(url) || url.toLowerCase().includes('m3u8');
 }
 
 export function PlayerModal({
@@ -127,42 +157,88 @@ export function PlayerModal({
   const [episodes, setEpisodes] = useState<EpisodeSummary[]>(target?.episodes || []);
 
   const [serverGroup, setServerGroup] = useState<ServerGroup>(() =>
-    target?.directVideoUrl ? 'direct' : getProviderLocation(target?.preferredServerId || defaultProvider).serverGroup
+    target?.directVideoUrl
+      ? 'direct'
+      : getProviderLocation(target?.preferredServerId || defaultProvider).serverGroup
   );
   const [serverIdx, setServerIdx] = useState<number>(() =>
-    target?.directVideoUrl ? 0 : getProviderLocation(target?.preferredServerId || defaultProvider).serverIdx
+    target?.directVideoUrl
+      ? 0
+      : getProviderLocation(target?.preferredServerId || defaultProvider).serverIdx
   );
-  const [directUrlInput, setDirectUrlInput] = useState<string>(target?.directVideoUrl || '');
-  const [activeDirectUrl, setActiveDirectUrl] = useState<string>(target?.directVideoUrl || '');
 
+  // Direct HTML5 stream + subtitles per preset
+  const [directUrlInput, setDirectUrlInput] = useState<string>(target?.directVideoUrl || '');
+  const [subtitleUrlInput, setSubtitleUrlInput] = useState<string>(target?.directSubtitleUrl || '');
+  const [activeDirectUrl, setActiveDirectUrl] = useState<string>(
+    sanitizeHttpUrl(target?.directVideoUrl || '')
+  );
+  const [activeSubtitleUrl, setActiveSubtitleUrl] = useState<string>(
+    sanitizeHttpUrl(target?.directSubtitleUrl || '')
+  );
+  const [presetStreams, setPresetStreams] = useState<
+    Record<number, { videoUrl: string; subtitleUrl: string }>
+  >({});
+  const [resolvedTrackSrc, setResolvedTrackSrc] = useState<string>('');
+  const [resolvingWorkerPreset, setResolvingWorkerPreset] = useState<boolean>(false);
+
+  // HLS quality & resolution state
+  const [hlsQualities, setHlsQualities] = useState<Html5QualityOption[]>([]);
+  const [selectedHlsLevel, setSelectedHlsLevel] = useState<number>(-1);
+  const [detectedQualityLabel, setDetectedQualityLabel] = useState<string>('Máx. calidad');
+  const [needsUnmuteTap, setNeedsUnmuteTap] = useState<boolean>(false);
+
+  // Sync clock & status state
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [positionSeconds, setPositionSeconds] = useState<number>(target?.resumeSeconds || 0);
   const [durationSeconds, setDurationSeconds] = useState<number>(0);
   const [playbackUpdatedAtMs, setPlaybackUpdatedAtMs] = useState<number>(() => Date.now());
   const [displayClockSec, setDisplayClockSec] = useState<number>(target?.resumeSeconds || 0);
+  const [lastSyncActor, setLastSyncActor] = useState<string>('');
 
   // Watch2Together room state
   const [roomDoc, setRoomDoc] = useState<WatchRoomDoc | null>(null);
   const [roomNotFound, setRoomNotFound] = useState(false);
+  const [roomFull, setRoomFull] = useState(false);
   const [participants, setParticipants] = useState<WatchRoomParticipant[]>([]);
   const [roomMessages, setRoomMessages] = useState<WatchRoomMessage[]>([]);
   const [roomChatText, setRoomChatText] = useState('');
   const [micActive, setMicActive] = useState(false);
   const [peerId, setPeerId] = useState('');
 
-  // Refs for <video> and loop prevention
+  // Refs for <video>, HLS, loop prevention & sync state
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const hlsRef = useRef<Hls | null>(null);
+  const trackBlobUrlRef = useRef<string | null>(null);
   const roomChatEndRef = useRef<HTMLDivElement | null>(null);
-  const isApplyingRemoteSyncRef = useRef<boolean>(false);
-  const remoteSyncTimerRef = useRef<number | null>(null);
-  const lastLocalBroadcastMsRef = useRef<number>(0);
+
+  const ignoreLocalEventsUntilMsRef = useRef<number>(0);
+  const syncSeqRef = useRef<number>(1);
+  const lastAppliedSyncRef = useRef<{ seq: number; updatedAtMs: number }>({
+    seq: 0,
+    updatedAtMs: 0,
+  });
+  const latestSyncStateRef = useRef<{
+    isPlaying: boolean;
+    positionSeconds: number;
+    durationSeconds: number;
+    playbackUpdatedAtMs: number;
+  }>({
+    isPlaying: false,
+    positionSeconds: 0,
+    durationSeconds: 0,
+    playbackUpdatedAtMs: Date.now(),
+  });
   const lastHistorySaveRef = useRef<number>(0);
   const resumeAppliedRef = useRef<boolean>(false);
+
   const peerRef = useRef<Peer | null>(null);
   const peerConnsRef = useRef<Map<string, DataConnection>>(new Map());
   const localStreamRef = useRef<MediaStream | null>(null);
   const audioCallsRef = useRef<Map<string, MediaConnection>>(new Map());
   const remoteAudioRefs = useRef<Map<string, HTMLAudioElement>>(new Map());
+
+  const activeHtml5Preset = useMemo(() => getHtml5PresetByIdx(serverIdx), [serverIdx]);
 
   // Sync local state when opening a new solo target
   useEffect(() => {
@@ -174,16 +250,30 @@ export function PlayerModal({
     setTemporada(target.temporada || 1);
     setEpisodio(target.episodio || 1);
     setEpisodes(target.episodes || []);
+
+    const isDirect = Boolean(target.directVideoUrl);
     const initialLoc = getProviderLocation(target.preferredServerId || defaultProvider);
-    setServerGroup(target.directVideoUrl ? 'direct' : initialLoc.serverGroup);
-    setServerIdx(target.directVideoUrl ? 0 : initialLoc.serverIdx);
-    setActiveDirectUrl(sanitizeHttpUrl(target.directVideoUrl || ''));
+    setServerGroup(isDirect ? 'direct' : initialLoc.serverGroup);
+    setServerIdx(isDirect ? 0 : initialLoc.serverIdx);
+
+    const safeVideo = sanitizeHttpUrl(target.directVideoUrl || '');
+    const safeSub = sanitizeHttpUrl(target.directSubtitleUrl || '');
+    setActiveDirectUrl(safeVideo);
+    setActiveSubtitleUrl(safeSub);
     setDirectUrlInput(target.directVideoUrl || '');
+    setSubtitleUrlInput(target.directSubtitleUrl || '');
+
     const startSec = Math.max(0, target.resumeSeconds || 0);
     setPositionSeconds(startSec);
     setDisplayClockSec(startSec);
     setPlaybackUpdatedAtMs(Date.now());
-    setIsPlaying(Boolean(target.directVideoUrl));
+    setIsPlaying(Boolean(safeVideo));
+    latestSyncStateRef.current = {
+      isPlaying: Boolean(safeVideo),
+      positionSeconds: startSec,
+      durationSeconds: 0,
+      playbackUpdatedAtMs: Date.now(),
+    };
     resumeAppliedRef.current = false;
   }, [target, isWatchRoom, defaultProvider]);
 
@@ -225,20 +315,34 @@ export function PlayerModal({
     };
   }, [isOpen, tipo, tmdbId, temporada, episodes.length, apiKey, language]);
 
-  // Helper: mark remote sync flag (~450ms timeout) to avoid play/pause/seeked feedback loops
-  const runWithRemoteSyncGuard = (fn: () => void) => {
-    isApplyingRemoteSyncRef.current = true;
-    if (remoteSyncTimerRef.current) window.clearTimeout(remoteSyncTimerRef.current);
+  // Time-windowed remote sync guard (~1400ms covers buffered seeked/play/pause DOM events)
+  const runWithRemoteSyncGuard = useCallback((fn: () => void) => {
+    ignoreLocalEventsUntilMsRef.current = Date.now() + 1400;
     try {
       fn();
     } finally {
-      remoteSyncTimerRef.current = window.setTimeout(() => {
-        isApplyingRemoteSyncRef.current = false;
-      }, 450);
+      ignoreLocalEventsUntilMsRef.current = Math.max(
+        ignoreLocalEventsUntilMsRef.current,
+        Date.now() + 1200
+      );
     }
-  };
+  }, []);
 
-  // Compute current active provider & URL
+  const isGuardActive = () => Date.now() < ignoreLocalEventsUntilMsRef.current;
+
+  // Attempt play cleanly with autoplay muted fallback
+  const safePlayVideo = useCallback((videoEl: HTMLVideoElement) => {
+    videoEl.play().catch((err: unknown) => {
+      const name = err instanceof Error ? err.name : '';
+      if (name === 'NotAllowedError') {
+        videoEl.muted = true;
+        setNeedsUnmuteTap(true);
+        videoEl.play().catch(() => {});
+      }
+    });
+  }, []);
+
+  // Compute current active embed provider & URL
   const activeProvider = useMemo(() => {
     if (serverGroup === 'direct') return null;
     const prov = findProviderByGroupAndIdx(serverGroup, serverIdx);
@@ -256,64 +360,238 @@ export function PlayerModal({
 
   const activeServerLabel =
     serverGroup === 'direct'
-      ? 'Stream Directo (<video>)'
+      ? activeHtml5Preset.nombre
       : activeProvider?.nombre || 'VidLink · Multi-Audio';
 
-  // Apply remote Watch2Together state onto local state + <video>
-  const applyRemoteRoomState = (remote: {
-    isPlaying: boolean;
-    positionSeconds: number;
-    durationSeconds: number;
-    playbackUpdatedAtMs: number;
-    serverGroup: ServerGroup;
-    serverIdx: number;
-    serverUrl: string;
-    season: number;
-    episode: number;
-  }) => {
-    const elapsed = remote.isPlaying
-      ? Math.max(0, (Date.now() - (remote.playbackUpdatedAtMs || Date.now())) / 1000)
-      : 0;
-    const targetSec = Math.max(
-      0,
-      Math.min(
-        remote.durationSeconds > 0 ? remote.durationSeconds : 86400,
-        remote.positionSeconds + elapsed
-      )
-    );
-
-    setServerGroup(remote.serverGroup);
-    setServerIdx(remote.serverIdx);
-    if (remote.serverGroup === 'direct' && remote.serverUrl) {
-      setActiveDirectUrl(sanitizeHttpUrl(remote.serverUrl));
+  // Convert external .srt or pass through .vtt to browser-ready subtitle track
+  useEffect(() => {
+    if (trackBlobUrlRef.current) {
+      URL.revokeObjectURL(trackBlobUrlRef.current);
+      trackBlobUrlRef.current = null;
     }
-    setTemporada(remote.season);
-    setEpisodio(remote.episode);
-    setIsPlaying(remote.isPlaying);
-    setPositionSeconds(remote.positionSeconds);
-    setDurationSeconds(remote.durationSeconds);
-    setPlaybackUpdatedAtMs(remote.playbackUpdatedAtMs);
-    setDisplayClockSec(targetSec);
+    const cleanSub = sanitizeHttpUrl(activeSubtitleUrl);
+    if (serverGroup !== 'direct' || !activeHtml5Preset.subtitleEnabled || !cleanSub) {
+      setResolvedTrackSrc('');
+      return;
+    }
 
-    const videoEl = videoRef.current;
-    if (videoEl && remote.serverGroup === 'direct') {
-      runWithRemoteSyncGuard(() => {
-        if (Math.abs(videoEl.currentTime - targetSec) > 1.2) {
-          videoEl.currentTime = targetSec;
-        }
-        if (remote.isPlaying && videoEl.paused) {
-          videoEl.play().catch(() => {});
-        } else if (!remote.isPlaying && !videoEl.paused) {
-          videoEl.pause();
+    let cancelled = false;
+    if (/\.srt(\?|$)/i.test(cleanSub)) {
+      fetch(cleanSub)
+        .then((res) => (res.ok ? res.text() : Promise.reject(new Error('srt-fetch-failed'))))
+        .then((text) => {
+          if (cancelled) return;
+          const vtt = convertSrtToVtt(text);
+          const blobUrl = URL.createObjectURL(new Blob([vtt], { type: 'text/vtt;charset=utf-8' }));
+          trackBlobUrlRef.current = blobUrl;
+          setResolvedTrackSrc(blobUrl);
+        })
+        .catch(() => {
+          if (!cancelled) setResolvedTrackSrc(cleanSub);
+        });
+    } else {
+      setResolvedTrackSrc(cleanSub);
+    }
+
+    return () => {
+      cancelled = true;
+      if (trackBlobUrlRef.current) {
+        URL.revokeObjectURL(trackBlobUrlRef.current);
+        trackBlobUrlRef.current = null;
+      }
+    };
+  }, [serverGroup, activeSubtitleUrl, activeHtml5Preset.subtitleEnabled, activeHtml5Preset.serverIdx]);
+
+  // Enforce active <track> mode matching selected HTML5 preset
+  useEffect(() => {
+    const vid = videoRef.current;
+    if (!vid || serverGroup !== 'direct') return;
+    const syncTracks = () => {
+      const tracks = vid.textTracks;
+      for (let i = 0; i < tracks.length; i += 1) {
+        tracks[i].mode = activeHtml5Preset.subtitleEnabled && resolvedTrackSrc ? 'showing' : 'disabled';
+      }
+    };
+    syncTracks();
+    const t = window.setTimeout(syncTracks, 250);
+    return () => window.clearTimeout(t);
+  }, [serverGroup, resolvedTrackSrc, activeHtml5Preset.subtitleEnabled, activeHtml5Preset.serverIdx]);
+
+  // Mount HLS.js or native <video> stream at highest resolution
+  useEffect(() => {
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
+    setHlsQualities([]);
+    setSelectedHlsLevel(-1);
+    setDetectedQualityLabel('Máx. calidad');
+    setNeedsUnmuteTap(false);
+    resumeAppliedRef.current = false;
+
+    const vid = videoRef.current;
+    const streamUrl = sanitizeHttpUrl(activeDirectUrl);
+    if (!vid || serverGroup !== 'direct' || !streamUrl) return;
+
+    if (isHlsStream(streamUrl) && Hls.isSupported()) {
+      const hls = new Hls({
+        enableWorker: true,
+        startLevel: -1,
+        capLevelToPlayerSize: false,
+        maxBufferLength: 60,
+        maxMaxBufferLength: 120,
+      });
+      hlsRef.current = hls;
+      hls.loadSource(streamUrl);
+      hls.attachMedia(vid);
+
+      hls.on(Hls.Events.MANIFEST_PARSED, (_evt, data) => {
+        const levels = data.levels || [];
+        if (levels.length > 0) {
+          let bestIdx = 0;
+          let maxHeight = 0;
+          const uniqueHeights = new Map<number, number>();
+          levels.forEach((lvl, idx) => {
+            const h = lvl.height || 0;
+            if (h > maxHeight) {
+              maxHeight = h;
+              bestIdx = idx;
+            }
+            if (h > 0 && !uniqueHeights.has(h)) {
+              uniqueHeights.set(h, idx);
+            }
+          });
+          // Force highest quality level by default
+          hls.currentLevel = bestIdx;
+          hls.nextLevel = bestIdx;
+          setSelectedHlsLevel(bestIdx);
+          if (maxHeight >= 2160) setDetectedQualityLabel('4K UHD');
+          else if (maxHeight > 0) setDetectedQualityLabel(`${maxHeight}p HD`);
+
+          const opts: Html5QualityOption[] = Array.from(uniqueHeights.entries())
+            .sort((a, b) => b[0] - a[0])
+            .map(([height, levelIndex]) => ({
+              levelIndex,
+              height,
+              label: height >= 2160 ? `4K (${height}p)` : `${height}p HD`,
+            }));
+          setHlsQualities(opts);
         }
       });
+
+      hls.on(Hls.Events.LEVEL_SWITCHED, (_evt, data) => {
+        const lvl = hls.levels[data.level];
+        if (lvl?.height) {
+          setDetectedQualityLabel(lvl.height >= 2160 ? '4K UHD' : `${lvl.height}p HD`);
+        }
+      });
+
+      return () => {
+        hls.destroy();
+        if (hlsRef.current === hls) hlsRef.current = null;
+      };
     }
-  };
+
+    // Native MP4 / WebM / Safari HLS
+    vid.src = streamUrl;
+    vid.load();
+    return () => {
+      vid.removeAttribute('src');
+    };
+  }, [activeDirectUrl, serverGroup, serverIdx]);
+
+  // Apply remote Watch2Together state onto local state + <video>
+  const applyRemoteRoomState = useCallback(
+    (remote: {
+      isPlaying: boolean;
+      positionSeconds: number;
+      durationSeconds: number;
+      playbackUpdatedAtMs: number;
+      syncSeq?: number;
+      serverGroup: ServerGroup;
+      serverIdx: number;
+      serverUrl: string;
+      subtitleUrl?: string;
+      season: number;
+      episode: number;
+      actorName?: string;
+    }) => {
+      const incomingSeq = Number(remote.syncSeq || 0);
+      const incomingTs = Number(remote.playbackUpdatedAtMs || 0);
+      if (
+        incomingSeq > 0 &&
+        incomingSeq < lastAppliedSyncRef.current.seq &&
+        incomingTs <= lastAppliedSyncRef.current.updatedAtMs
+      ) {
+        return;
+      }
+      lastAppliedSyncRef.current = {
+        seq: Math.max(lastAppliedSyncRef.current.seq, incomingSeq),
+        updatedAtMs: Math.max(lastAppliedSyncRef.current.updatedAtMs, incomingTs),
+      };
+      if (incomingSeq > syncSeqRef.current) {
+        syncSeqRef.current = incomingSeq;
+      }
+
+      const elapsed = remote.isPlaying
+        ? Math.max(0, (Date.now() - (remote.playbackUpdatedAtMs || Date.now())) / 1000)
+        : 0;
+      const targetSec = Math.max(
+        0,
+        Math.min(
+          remote.durationSeconds > 0 ? remote.durationSeconds : 86400,
+          remote.positionSeconds + elapsed
+        )
+      );
+
+      latestSyncStateRef.current = {
+        isPlaying: remote.isPlaying,
+        positionSeconds: remote.positionSeconds,
+        durationSeconds: remote.durationSeconds,
+        playbackUpdatedAtMs: remote.playbackUpdatedAtMs,
+      };
+
+      setServerGroup(remote.serverGroup);
+      setServerIdx(remote.serverIdx);
+      if (remote.serverGroup === 'direct') {
+        const cleanUrl = sanitizeHttpUrl(remote.serverUrl || '');
+        const cleanSub = sanitizeHttpUrl(remote.subtitleUrl || '');
+        setActiveDirectUrl(cleanUrl);
+        setActiveSubtitleUrl(cleanSub);
+        if (cleanUrl) setDirectUrlInput(cleanUrl);
+        setSubtitleUrlInput(cleanSub);
+      }
+      setTemporada(remote.season);
+      setEpisodio(remote.episode);
+      setIsPlaying(remote.isPlaying);
+      setPositionSeconds(remote.positionSeconds);
+      setDurationSeconds(remote.durationSeconds);
+      setPlaybackUpdatedAtMs(remote.playbackUpdatedAtMs);
+      setDisplayClockSec(targetSec);
+      if (remote.actorName) setLastSyncActor(remote.actorName);
+
+      const videoEl = videoRef.current;
+      if (videoEl && remote.serverGroup === 'direct' && remote.serverUrl) {
+        runWithRemoteSyncGuard(() => {
+          if (Math.abs(videoEl.currentTime - targetSec) > 0.65) {
+            videoEl.currentTime = targetSec;
+          }
+          if (remote.isPlaying && videoEl.paused) {
+            safePlayVideo(videoEl);
+          } else if (!remote.isPlaying && !videoEl.paused) {
+            videoEl.pause();
+          }
+        });
+      }
+    },
+    [runWithRemoteSyncGuard, safePlayVideo]
+  );
 
   // Subscribe to Firestore Watch2Together room, participants & chat
   useEffect(() => {
     if (!roomId || !user || !user.emailVerified) return;
     setRoomNotFound(false);
+    setRoomFull(false);
 
     const unsubRoom = subscribeWatchRoom(roomId, (room) => {
       if (!room) {
@@ -327,10 +605,10 @@ export function PlayerModal({
       setTitulo(room.title);
       if (room.imdbId) setImdbId(room.imdbId);
 
-      // Skip stale self-echoes when a newer local control update already ran
+      // Ignore stale self-echo while a newer local broadcast is in flight
       if (
         room.lastUpdatedByUid === user.uid &&
-        room.playbackUpdatedAtMs < lastLocalBroadcastMsRef.current
+        (room.syncSeq || 0) < syncSeqRef.current
       ) {
         return;
       }
@@ -340,11 +618,14 @@ export function PlayerModal({
         positionSeconds: room.positionSeconds,
         durationSeconds: room.durationSeconds,
         playbackUpdatedAtMs: room.playbackUpdatedAtMs,
+        syncSeq: room.syncSeq,
         serverGroup: room.serverGroup,
         serverIdx: room.serverIdx,
         serverUrl: room.serverUrl,
+        subtitleUrl: room.subtitleUrl || '',
         season: room.season,
         episode: room.episode,
+        actorName: room.lastUpdatedByName,
       });
     });
 
@@ -360,33 +641,49 @@ export function PlayerModal({
       unsubRoom();
       unsubPart();
       unsubMsgs();
-      if (remoteSyncTimerRef.current) window.clearTimeout(remoteSyncTimerRef.current);
     };
-  }, [roomId, user]);
+  }, [roomId, user, applyRemoteRoomState]);
 
   // Auto-scroll Watch2Together chat
   useEffect(() => {
     roomChatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [roomMessages.length]);
 
-  // PeerJS initialization for Watch2Together backup sync + optional WebRTC voice
+  // PeerJS initialization + 10-participant cap + presence heartbeat
   useEffect(() => {
     if (!roomId || !user || !user.emailVerified) return;
 
     const safePeerId = `bymonta_${roomId}_${user.uid}`.replace(/[^a-zA-Z0-9_-]/g, '_');
     const peer = new Peer(safePeerId);
     peerRef.current = peer;
+    let active = true;
 
-    peer.on('open', (id) => {
-      setPeerId(id);
+    const registerPresence = (pid: string, mic: boolean) =>
       upsertWatchParticipant(roomId, {
         uid: user.uid,
         username: profile?.username || 'usuario',
         displayName: profile?.displayName || user.displayName || 'Usuario',
         photoUrl: profile?.photoUrl || user.photoURL || '',
-        peerId: id,
-        micActive: false,
-      }).catch(() => {});
+        peerId: pid,
+        micActive: mic,
+      });
+
+    // Register presence immediately on join
+    registerPresence(safePeerId, false).catch((err) => {
+      if (active && err instanceof Error && err.message === 'room-full') {
+        setRoomFull(true);
+        onNotify('Esta sala Watch2Together ya alcanzó el máximo de 10 personas.', 'warning');
+      }
+    });
+
+    peer.on('open', (id) => {
+      if (!active) return;
+      setPeerId(id);
+      registerPresence(id, false).catch((err) => {
+        if (active && err instanceof Error && err.message === 'room-full') {
+          setRoomFull(true);
+        }
+      });
     });
 
     peer.on('connection', (conn) => {
@@ -416,7 +713,20 @@ export function PlayerModal({
       audioCallsRef.current.set(call.peer, call);
     });
 
+    // Heartbeat every 20s so stale slots free up for up to 10 active participants
+    const heartbeat = window.setInterval(() => {
+      registerPresence(peer.id || safePeerId, Boolean(localStreamRef.current)).catch(() => {});
+    }, 20000);
+
+    const onBeforeUnload = () => {
+      leaveWatchParticipant(roomId, user.uid);
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+
     return () => {
+      active = false;
+      window.clearInterval(heartbeat);
+      window.removeEventListener('beforeunload', onBeforeUnload);
       leaveWatchParticipant(roomId, user.uid);
       peerConnsRef.current.forEach((c) => c.close());
       peerConnsRef.current.clear();
@@ -435,10 +745,10 @@ export function PlayerModal({
     };
   }, [roomId, user?.uid]);
 
-  // Connect PeerJS data channels to room participants
+  // Connect PeerJS data channels to up to 10 room participants
   useEffect(() => {
     const peer = peerRef.current;
-    if (!peer || !peerId) return;
+    if (!peer || !peerId || roomFull) return;
     for (const p of participants) {
       if (!p.peerId || p.peerId === peerId || peerConnsRef.current.has(p.peerId)) continue;
       const conn = peer.connect(p.peerId);
@@ -455,16 +765,41 @@ export function PlayerModal({
         peerConnsRef.current.delete(p.peerId);
       });
     }
-  }, [participants, peerId]);
+  }, [participants, peerId, roomFull, applyRemoteRoomState]);
 
-  // Live synced clock tick every 1s
+  // Live synced clock + periodic HTML5 drift correction every 2s
   useEffect(() => {
     if (!isOpen) return;
     const interval = window.setInterval(() => {
-      if (serverGroup === 'direct' && videoRef.current) {
-        setDisplayClockSec(videoRef.current.currentTime || 0);
+      const vid = videoRef.current;
+      if (serverGroup === 'direct' && vid && activeDirectUrl) {
+        setDisplayClockSec(vid.currentTime || 0);
+
+        if (isWatchRoom && !isGuardActive()) {
+          const refState = latestSyncStateRef.current;
+          const expected = Math.max(
+            0,
+            refState.positionSeconds +
+              (refState.isPlaying
+                ? Math.max(0, (Date.now() - (refState.playbackUpdatedAtMs || Date.now())) / 1000)
+                : 0)
+          );
+          const drift = Math.abs((vid.currentTime || 0) - expected);
+          const maxAllowedDrift = refState.isPlaying ? 0.65 : 0.35;
+          if (drift > maxAllowedDrift && vid.readyState >= 1) {
+            runWithRemoteSyncGuard(() => {
+              vid.currentTime = expected;
+            });
+          }
+          if (refState.isPlaying && vid.paused && vid.readyState >= 2) {
+            runWithRemoteSyncGuard(() => safePlayVideo(vid));
+          } else if (!refState.isPlaying && !vid.paused) {
+            runWithRemoteSyncGuard(() => vid.pause());
+          }
+        }
         return;
       }
+
       if (isPlaying) {
         const elapsed = (Date.now() - playbackUpdatedAtMs) / 1000;
         const next = Math.max(0, positionSeconds + elapsed);
@@ -473,15 +808,30 @@ export function PlayerModal({
         setDisplayClockSec(positionSeconds);
       }
     }, 500);
+
     return () => window.clearInterval(interval);
-  }, [isOpen, isPlaying, positionSeconds, playbackUpdatedAtMs, durationSeconds, serverGroup]);
+  }, [
+    isOpen,
+    isPlaying,
+    positionSeconds,
+    playbackUpdatedAtMs,
+    durationSeconds,
+    serverGroup,
+    activeDirectUrl,
+    isWatchRoom,
+    runWithRemoteSyncGuard,
+    safePlayVideo,
+  ]);
 
   // Listen to postMessage events from compatible embed players (e.g. VidLink)
   useEffect(() => {
     if (!isOpen) return;
     const onMessage = (event: MessageEvent) => {
       if (!event.data || typeof event.data !== 'object') return;
-      const payload = event.data as { type?: string; data?: { currentTime?: number; duration?: number; event?: string } };
+      const payload = event.data as {
+        type?: string;
+        data?: { currentTime?: number; duration?: number };
+      };
       if (payload.type === 'PLAYER_EVENT' && payload.data) {
         const cur = Number(payload.data.currentTime || 0);
         const dur = Number(payload.data.duration || 0);
@@ -515,7 +865,7 @@ export function PlayerModal({
       lastEpisode: episodio,
       positionSeconds: posSec,
       durationSeconds: durSec,
-      serverId: activeProvider?.id || 'direct',
+      serverId: serverGroup === 'direct' ? activeHtml5Preset.id : activeProvider?.id || 'direct',
     });
   };
 
@@ -528,84 +878,106 @@ export function PlayerModal({
     serverIdx?: number;
     serverLabel?: string;
     serverUrl?: string;
+    subtitleUrl?: string;
     season?: number;
     episode?: number;
   }) => {
     const nowMs = Date.now();
-    lastLocalBroadcastMsRef.current = nowMs;
+    syncSeqRef.current += 1;
+    const nextSeq = syncSeqRef.current;
+
     const nextGroup = patch.serverGroup ?? serverGroup;
     const nextIdx = patch.serverIdx ?? serverIdx;
     const nextSeason = patch.season ?? temporada;
     const nextEp = patch.episode ?? episodio;
     const nextUrl =
-      patch.serverUrl ?? (nextGroup === 'direct' ? activeDirectUrl : activeIframeUrl);
+      patch.serverUrl !== undefined
+        ? patch.serverUrl
+        : nextGroup === 'direct'
+          ? activeDirectUrl
+          : activeIframeUrl;
+    const nextSub =
+      patch.subtitleUrl !== undefined
+        ? patch.subtitleUrl
+        : nextGroup === 'direct'
+          ? activeSubtitleUrl
+          : '';
     const nextLabel = patch.serverLabel ?? activeServerLabel;
+    const actorName = profile?.displayName || user?.displayName || 'Tú';
+
+    lastAppliedSyncRef.current = { seq: nextSeq, updatedAtMs: nowMs };
+    latestSyncStateRef.current = {
+      isPlaying: patch.isPlaying,
+      positionSeconds: patch.positionSeconds,
+      durationSeconds: patch.durationSeconds,
+      playbackUpdatedAtMs: nowMs,
+    };
 
     setIsPlaying(patch.isPlaying);
     setPositionSeconds(patch.positionSeconds);
     setDurationSeconds(patch.durationSeconds);
     setPlaybackUpdatedAtMs(nowMs);
     setDisplayClockSec(patch.positionSeconds);
+    setLastSyncActor(actorName);
 
-    if (roomId && user && user.emailVerified) {
-      // PeerJS instant broadcast
+    if (roomId && user && user.emailVerified && !roomFull) {
       const peerMsg: PeerSyncPayload = {
         kind: 'sync',
         isPlaying: patch.isPlaying,
         positionSeconds: patch.positionSeconds,
         durationSeconds: patch.durationSeconds,
         playbackUpdatedAtMs: nowMs,
+        syncSeq: nextSeq,
         serverGroup: nextGroup,
         serverIdx: nextIdx,
         serverLabel: nextLabel,
         serverUrl: nextUrl,
+        subtitleUrl: nextSub,
         season: nextSeason,
         episode: nextEp,
+        actorName,
       };
       peerConnsRef.current.forEach((conn) => {
         if (conn.open) conn.send(peerMsg);
       });
 
-      // Authoritative Firestore update
       try {
-        await updateWatchRoomState(
-          roomId,
-          user.uid,
-          profile?.displayName || user.displayName || 'Usuario',
-          {
-            isPlaying: patch.isPlaying,
-            positionSeconds: patch.positionSeconds,
-            durationSeconds: patch.durationSeconds,
-            playbackUpdatedAtMs: nowMs,
-            serverGroup: nextGroup,
-            serverIdx: nextIdx,
-            serverLabel: nextLabel,
-            serverUrl: nextUrl,
-            season: nextSeason,
-            episode: nextEp,
-          }
-        );
+        await updateWatchRoomState(roomId, user.uid, actorName, {
+          isPlaying: patch.isPlaying,
+          positionSeconds: patch.positionSeconds,
+          durationSeconds: patch.durationSeconds,
+          playbackUpdatedAtMs: nowMs,
+          syncSeq: nextSeq,
+          serverGroup: nextGroup,
+          serverIdx: nextIdx,
+          serverLabel: nextLabel,
+          serverUrl: nextUrl,
+          subtitleUrl: nextSub,
+          season: nextSeason,
+          episode: nextEp,
+        });
       } catch (err) {
         onNotify(translateFirebaseError(err), 'warning');
       }
     }
   };
 
-  const handleTogglePlayPause = () => {
+  const handleTogglePlayPause = useCallback(() => {
     const nextPlaying = !isPlaying;
     const cur =
-      serverGroup === 'direct' && videoRef.current
+      serverGroup === 'direct' && videoRef.current && activeDirectUrl
         ? videoRef.current.currentTime
         : displayClockSec;
     const dur =
-      serverGroup === 'direct' && videoRef.current
+      serverGroup === 'direct' && videoRef.current && activeDirectUrl
         ? videoRef.current.duration || durationSeconds
         : durationSeconds;
 
-    if (serverGroup === 'direct' && videoRef.current) {
+    if (serverGroup === 'direct' && videoRef.current && activeDirectUrl) {
       runWithRemoteSyncGuard(() => {
-        if (nextPlaying) videoRef.current?.play().catch(() => {});
-        else videoRef.current?.pause();
+        if (!videoRef.current) return;
+        if (nextPlaying) safePlayVideo(videoRef.current);
+        else videoRef.current.pause();
       });
     }
     broadcastRoomUpdate({
@@ -615,34 +987,119 @@ export function PlayerModal({
     });
     lastHistorySaveRef.current = 0;
     persistHistory(cur, Number.isFinite(dur) ? dur : 0);
-  };
+  }, [isPlaying, serverGroup, activeDirectUrl, displayClockSec, durationSeconds, runWithRemoteSyncGuard, safePlayVideo]);
 
-  const handleSeekAbsolute = (targetSec: number) => {
-    const dur =
-      serverGroup === 'direct' && videoRef.current
-        ? videoRef.current.duration || durationSeconds
-        : durationSeconds;
-    const clamped = Math.max(0, dur > 0 ? Math.min(dur, targetSec) : targetSec);
-    if (serverGroup === 'direct' && videoRef.current) {
-      runWithRemoteSyncGuard(() => {
-        if (videoRef.current) videoRef.current.currentTime = clamped;
+  const handleSeekAbsolute = useCallback(
+    (targetSec: number) => {
+      const dur =
+        serverGroup === 'direct' && videoRef.current && activeDirectUrl
+          ? videoRef.current.duration || durationSeconds
+          : durationSeconds;
+      const clamped = Math.max(0, dur > 0 ? Math.min(dur, targetSec) : targetSec);
+      if (serverGroup === 'direct' && videoRef.current && activeDirectUrl) {
+        runWithRemoteSyncGuard(() => {
+          if (videoRef.current) videoRef.current.currentTime = clamped;
+        });
+      }
+      broadcastRoomUpdate({
+        isPlaying,
+        positionSeconds: clamped,
+        durationSeconds: Number.isFinite(dur) ? dur : 0,
       });
+      lastHistorySaveRef.current = 0;
+      persistHistory(clamped, Number.isFinite(dur) ? dur : 0);
+    },
+    [serverGroup, activeDirectUrl, durationSeconds, isPlaying, runWithRemoteSyncGuard]
+  );
+
+  const handleSeekDelta = useCallback(
+    (deltaSec: number) => {
+      const base =
+        serverGroup === 'direct' && videoRef.current && activeDirectUrl
+          ? videoRef.current.currentTime
+          : displayClockSec;
+      handleSeekAbsolute(base + deltaSec);
+    },
+    [serverGroup, activeDirectUrl, displayClockSec, handleSeekAbsolute]
+  );
+
+  // Hotkeys: Space (Play/Pause), Left (-5s), Right (+5s)
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (document.activeElement?.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+      if (e.key === ' ') {
+        e.preventDefault();
+        handleTogglePlayPause();
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        handleSeekDelta(-5);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        handleSeekDelta(5);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isOpen, handleTogglePlayPause, handleSeekDelta]);
+
+  // Select one of the 3 HTML5 Watch2Together servers (Sub ES / Sub AR / Dub ES)
+  const handleSelectHtml5Preset = async (presetIdx: number) => {
+    const preset = getHtml5PresetByIdx(presetIdx);
+    setServerGroup('direct');
+    setServerIdx(preset.serverIdx);
+    resumeAppliedRef.current = false;
+
+    const cached = presetStreams[preset.serverIdx];
+    let nextVideo = sanitizeHttpUrl(cached?.videoUrl || activeDirectUrl || directUrlInput);
+    let nextSub = sanitizeHttpUrl(
+      cached?.subtitleUrl || (preset.subtitleEnabled ? activeSubtitleUrl || subtitleUrlInput : '')
+    );
+
+    setResolvingWorkerPreset(true);
+    try {
+      const workerRes = await resolveWorkerHtml5Source({
+        tipo,
+        tmdbId,
+        season: temporada,
+        episode: episodio,
+        imdbId,
+        mode: preset.modeKey,
+      });
+      if (workerRes?.videoUrl) {
+        nextVideo = workerRes.videoUrl;
+        nextSub = workerRes.subtitleUrl || nextSub;
+      }
+    } finally {
+      setResolvingWorkerPreset(false);
     }
+
+    if (!preset.subtitleEnabled) {
+      nextSub = '';
+    }
+
+    setActiveDirectUrl(nextVideo);
+    setActiveSubtitleUrl(nextSub);
+    if (nextVideo) setDirectUrlInput(nextVideo);
+    setSubtitleUrlInput(nextSub);
+    if (nextVideo) {
+      setPresetStreams((prev) => ({
+        ...prev,
+        [preset.serverIdx]: { videoUrl: nextVideo, subtitleUrl: nextSub },
+      }));
+    }
+
     broadcastRoomUpdate({
       isPlaying,
-      positionSeconds: clamped,
-      durationSeconds: Number.isFinite(dur) ? dur : 0,
+      positionSeconds: displayClockSec,
+      durationSeconds,
+      serverGroup: 'direct',
+      serverIdx: preset.serverIdx,
+      serverLabel: preset.nombre,
+      serverUrl: nextVideo,
+      subtitleUrl: nextSub,
     });
-    lastHistorySaveRef.current = 0;
-    persistHistory(clamped, Number.isFinite(dur) ? dur : 0);
-  };
-
-  const handleSeekDelta = (deltaSec: number) => {
-    const base =
-      serverGroup === 'direct' && videoRef.current
-        ? videoRef.current.currentTime
-        : displayClockSec;
-    handleSeekAbsolute(base + deltaSec);
   };
 
   const handleSelectEmbedServer = (provId: string) => {
@@ -658,29 +1115,64 @@ export function PlayerModal({
       serverIdx: loc.serverIdx,
       serverLabel: loc.provider.nombre,
       serverUrl: nextUrl,
+      subtitleUrl: '',
     });
   };
 
   const handleLoadDirectVideo = (e: FormEvent) => {
     e.preventDefault();
-    const safe = sanitizeHttpUrl(directUrlInput);
-    if (!safe) {
-      onNotify('Introduce una URL http:// o https:// válida de vídeo (.mp4 / .webm).', 'warning');
+    const safeVideo = sanitizeHttpUrl(directUrlInput);
+    const safeSub = activeHtml5Preset.subtitleEnabled ? sanitizeHttpUrl(subtitleUrlInput) : '';
+    if (!safeVideo) {
+      onNotify(
+        'Introduce una URL http:// o https:// válida de vídeo (.mp4, .m3u8 o .webm).',
+        'warning'
+      );
       return;
     }
+    const targetIdx = serverGroup === 'direct' ? serverIdx : 0;
+    const preset = getHtml5PresetByIdx(targetIdx);
+
     setServerGroup('direct');
-    setServerIdx(0);
-    setActiveDirectUrl(safe);
+    setServerIdx(preset.serverIdx);
+    setActiveDirectUrl(safeVideo);
+    setActiveSubtitleUrl(safeSub);
+    setPresetStreams((prev) => ({
+      ...prev,
+      [preset.serverIdx]: { videoUrl: safeVideo, subtitleUrl: safeSub },
+    }));
     resumeAppliedRef.current = false;
+
     broadcastRoomUpdate({
-      isPlaying: false,
-      positionSeconds: 0,
-      durationSeconds: 0,
+      isPlaying: true,
+      positionSeconds: displayClockSec > 0 ? displayClockSec : 0,
+      durationSeconds,
       serverGroup: 'direct',
-      serverIdx: 0,
-      serverLabel: 'Stream Directo (<video>)',
-      serverUrl: safe,
+      serverIdx: preset.serverIdx,
+      serverLabel: preset.nombre,
+      serverUrl: safeVideo,
+      subtitleUrl: safeSub,
     });
+  };
+
+  const handleManualResync = () => {
+    if (roomDoc) {
+      applyRemoteRoomState({
+        isPlaying: roomDoc.isPlaying,
+        positionSeconds: roomDoc.positionSeconds,
+        durationSeconds: roomDoc.durationSeconds,
+        playbackUpdatedAtMs: roomDoc.playbackUpdatedAtMs,
+        syncSeq: (roomDoc.syncSeq || 0) + 1,
+        serverGroup: roomDoc.serverGroup,
+        serverIdx: roomDoc.serverIdx,
+        serverUrl: roomDoc.serverUrl,
+        subtitleUrl: roomDoc.subtitleUrl || '',
+        season: roomDoc.season,
+        episode: roomDoc.episode,
+        actorName: roomDoc.lastUpdatedByName,
+      });
+      onNotify('Reproductor resincronizado al segundo exacto de la sala.', 'success');
+    }
   };
 
   const handleCopyRoomLink = async () => {
@@ -695,7 +1187,7 @@ export function PlayerModal({
   };
 
   const handleToggleMic = async () => {
-    if (!roomId || !user) return;
+    if (!roomId || !user || roomFull) return;
     if (micActive) {
       if (localStreamRef.current) {
         localStreamRef.current.getTracks().forEach((t) => t.stop());
@@ -753,7 +1245,7 @@ export function PlayerModal({
 
   const handleSendRoomChat = async (e: FormEvent) => {
     e.preventDefault();
-    if (!roomId || !user || !roomChatText.trim()) return;
+    if (!roomId || !user || !roomChatText.trim() || roomFull) return;
     try {
       await sendWatchRoomMessage(roomId, {
         senderUid: user.uid,
@@ -771,7 +1263,8 @@ export function PlayerModal({
 
   const dubProviders = PROVEEDORES.filter((p) => p.category === 'dub');
   const subProviders = PROVEEDORES.filter((p) => p.category === 'sub');
-  const effectiveMaxDur = durationSeconds > 0 ? durationSeconds : Math.max(3600, displayClockSec + 60);
+  const effectiveMaxDur =
+    durationSeconds > 0 ? durationSeconds : Math.max(3600, displayClockSec + 60);
 
   return (
     <div
@@ -796,12 +1289,19 @@ export function PlayerModal({
             <p className="text-xs text-zinc-400 truncate font-mono-nums">
               {tipo === 'tv' ? `T${temporada} · E${episodio} · ` : ''}
               {activeServerLabel}
+              {serverGroup === 'direct' ? ` · ${detectedQualityLabel}` : ''}
               {roomId ? ` · Sala ${roomId}` : ''}
             </p>
           </div>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {lastSyncActor && isWatchRoom && (
+            <span className="hidden md:inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-400/30 text-emerald-200 text-[11px] font-medium">
+              <Sparkles className="w-3 h-3" />
+              <span>Última acción: {lastSyncActor}</span>
+            </span>
+          )}
           {!roomId ? (
             <button
               type="button"
@@ -818,6 +1318,7 @@ export function PlayerModal({
                   serverIdx,
                   serverLabel: activeServerLabel,
                   serverUrl: serverGroup === 'direct' ? activeDirectUrl : activeIframeUrl,
+                  subtitleUrl: serverGroup === 'direct' ? activeSubtitleUrl : '',
                   positionSeconds: displayClockSec,
                   durationSeconds,
                 })
@@ -825,7 +1326,7 @@ export function PlayerModal({
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#e50914] hover:bg-red-600 text-white text-xs font-semibold transition-colors whitespace-nowrap"
             >
               <Tv className="w-3.5 h-3.5" />
-              <span>Ver juntos</span>
+              <span>Ver juntos (máx. 10)</span>
             </button>
           ) : (
             <button
@@ -844,8 +1345,26 @@ export function PlayerModal({
       <div className={`flex-1 grid ${isWatchRoom ? 'grid-cols-1 lg:grid-cols-12' : 'grid-cols-1'}`}>
         <div className={`${isWatchRoom ? 'lg:col-span-9' : ''} flex flex-col`}>
           {/* Player Stage */}
-          <div className="relative w-full bg-black h-[46vh] min-h-[260px] sm:h-[58vh] lg:h-[62vh]">
-            {roomNotFound ? (
+          <div className="relative w-full bg-black h-[46vh] min-h-[270px] sm:h-[58vh] lg:h-[62vh]">
+            {roomFull ? (
+              <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center space-y-3 bg-[#0e0f17]">
+                <Users className="w-10 h-10 text-[#e50914]" />
+                <p className="text-base font-bold text-white">
+                  Sala completa ({MAX_WATCH_ROOM_PARTICIPANTS} / {MAX_WATCH_ROOM_PARTICIPANTS} personas)
+                </p>
+                <p className="text-xs text-zinc-400 max-w-md">
+                  Esta sala Watch2Together alcanzó el límite máximo de 10 espectadores simultáneos.
+                  Puedes crear una nueva sala con tus amigos.
+                </p>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-4 py-2 rounded-xl bg-white hover:bg-zinc-200 text-black text-xs font-semibold"
+                >
+                  Volver al catálogo
+                </button>
+              </div>
+            ) : roomNotFound ? (
               <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center space-y-3">
                 <p className="text-base font-bold text-white">
                   Esta sala Watch2Together no existe o fue cerrada.
@@ -862,76 +1381,141 @@ export function PlayerModal({
                 </button>
               </div>
             ) : serverGroup === 'direct' && activeDirectUrl ? (
-              <video
-                ref={videoRef}
-                src={activeDirectUrl}
-                controls
-                playsInline
-                onLoadedMetadata={(e) => {
-                  const vid = e.currentTarget;
-                  if (vid.duration && Number.isFinite(vid.duration)) {
-                    setDurationSeconds(vid.duration);
-                  }
-                  const liveRoomTarget = roomDoc
-                    ? roomDoc.positionSeconds +
-                      (roomDoc.isPlaying
-                        ? Math.max(0, (Date.now() - (roomDoc.playbackUpdatedAtMs || Date.now())) / 1000)
-                        : 0)
-                    : target?.resumeSeconds || 0;
-                  if (!resumeAppliedRef.current) {
-                    resumeAppliedRef.current = true;
-                    runWithRemoteSyncGuard(() => {
-                      if (liveRoomTarget > 0) {
-                        vid.currentTime = liveRoomTarget;
-                        setDisplayClockSec(liveRoomTarget);
-                      }
-                      if (roomDoc?.isPlaying && vid.paused) {
-                        vid.play().catch(() => {});
-                      }
+              <>
+                <video
+                  ref={videoRef}
+                  controls
+                  playsInline
+                  crossOrigin="anonymous"
+                  onLoadedMetadata={(e) => {
+                    const vid = e.currentTarget;
+                    if (vid.duration && Number.isFinite(vid.duration)) {
+                      setDurationSeconds(vid.duration);
+                    }
+                    if (vid.videoHeight > 0 && hlsQualities.length === 0) {
+                      setDetectedQualityLabel(
+                        vid.videoHeight >= 2160 ? '4K UHD' : `${vid.videoHeight}p HD`
+                      );
+                    }
+                    const liveRoomTarget = roomDoc
+                      ? roomDoc.positionSeconds +
+                        (roomDoc.isPlaying
+                          ? Math.max(
+                              0,
+                              (Date.now() - (roomDoc.playbackUpdatedAtMs || Date.now())) / 1000
+                            )
+                          : 0)
+                      : target?.resumeSeconds || 0;
+                    if (!resumeAppliedRef.current) {
+                      resumeAppliedRef.current = true;
+                      runWithRemoteSyncGuard(() => {
+                        if (liveRoomTarget > 0) {
+                          vid.currentTime = liveRoomTarget;
+                          setDisplayClockSec(liveRoomTarget);
+                        }
+                        if ((roomDoc ? roomDoc.isPlaying : true) && vid.paused) {
+                          safePlayVideo(vid);
+                        }
+                      });
+                    }
+                  }}
+                  onPlay={(e) => {
+                    if (isGuardActive()) return;
+                    const vid = e.currentTarget;
+                    broadcastRoomUpdate({
+                      isPlaying: true,
+                      positionSeconds: vid.currentTime || 0,
+                      durationSeconds: Number.isFinite(vid.duration)
+                        ? vid.duration
+                        : durationSeconds,
                     });
-                  }
-                }}
-                onPlay={(e) => {
-                  if (isApplyingRemoteSyncRef.current) return;
-                  const vid = e.currentTarget;
-                  broadcastRoomUpdate({
-                    isPlaying: true,
-                    positionSeconds: vid.currentTime || 0,
-                    durationSeconds: Number.isFinite(vid.duration) ? vid.duration : durationSeconds,
-                  });
-                }}
-                onPause={(e) => {
-                  if (isApplyingRemoteSyncRef.current) return;
-                  const vid = e.currentTarget;
-                  lastHistorySaveRef.current = 0;
-                  persistHistory(vid.currentTime || 0, Number.isFinite(vid.duration) ? vid.duration : durationSeconds);
-                  broadcastRoomUpdate({
-                    isPlaying: false,
-                    positionSeconds: vid.currentTime || 0,
-                    durationSeconds: Number.isFinite(vid.duration) ? vid.duration : durationSeconds,
-                  });
-                }}
-                onSeeked={(e) => {
-                  if (isApplyingRemoteSyncRef.current) return;
-                  const vid = e.currentTarget;
-                  lastHistorySaveRef.current = 0;
-                  persistHistory(vid.currentTime || 0, Number.isFinite(vid.duration) ? vid.duration : durationSeconds);
-                  broadcastRoomUpdate({
-                    isPlaying: !vid.paused,
-                    positionSeconds: vid.currentTime || 0,
-                    durationSeconds: Number.isFinite(vid.duration) ? vid.duration : durationSeconds,
-                  });
-                }}
-                onTimeUpdate={(e) => {
-                  const vid = e.currentTarget;
-                  const cur = vid.currentTime || 0;
-                  const dur = Number.isFinite(vid.duration) ? vid.duration : durationSeconds;
-                  setDisplayClockSec(cur);
-                  if (dur > 0) setDurationSeconds(dur);
-                  persistHistory(cur, dur);
-                }}
-                className="w-full h-full bg-black object-contain"
-              />
+                  }}
+                  onPause={(e) => {
+                    if (isGuardActive()) return;
+                    const vid = e.currentTarget;
+                    lastHistorySaveRef.current = 0;
+                    persistHistory(
+                      vid.currentTime || 0,
+                      Number.isFinite(vid.duration) ? vid.duration : durationSeconds
+                    );
+                    broadcastRoomUpdate({
+                      isPlaying: false,
+                      positionSeconds: vid.currentTime || 0,
+                      durationSeconds: Number.isFinite(vid.duration)
+                        ? vid.duration
+                        : durationSeconds,
+                    });
+                  }}
+                  onSeeked={(e) => {
+                    if (isGuardActive()) return;
+                    const vid = e.currentTarget;
+                    lastHistorySaveRef.current = 0;
+                    persistHistory(
+                      vid.currentTime || 0,
+                      Number.isFinite(vid.duration) ? vid.duration : durationSeconds
+                    );
+                    broadcastRoomUpdate({
+                      isPlaying: !vid.paused,
+                      positionSeconds: vid.currentTime || 0,
+                      durationSeconds: Number.isFinite(vid.duration)
+                        ? vid.duration
+                        : durationSeconds,
+                    });
+                  }}
+                  onTimeUpdate={(e) => {
+                    const vid = e.currentTarget;
+                    const cur = vid.currentTime || 0;
+                    const dur = Number.isFinite(vid.duration) ? vid.duration : durationSeconds;
+                    setDisplayClockSec(cur);
+                    if (dur > 0) setDurationSeconds(dur);
+                    persistHistory(cur, dur);
+                  }}
+                  className="w-full h-full bg-black object-contain"
+                >
+                  {resolvedTrackSrc && activeHtml5Preset.subtitleEnabled && (
+                    <track
+                      key={`${activeHtml5Preset.id}_${resolvedTrackSrc}`}
+                      kind="subtitles"
+                      src={resolvedTrackSrc}
+                      srcLang={activeHtml5Preset.trackLang}
+                      label={activeHtml5Preset.trackLabel}
+                      default
+                    />
+                  )}
+                </video>
+
+                {needsUnmuteTap && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (videoRef.current) {
+                        videoRef.current.muted = false;
+                        setNeedsUnmuteTap(false);
+                      }
+                    }}
+                    className="absolute bottom-14 right-4 z-10 inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#e50914] hover:bg-red-600 text-white text-xs font-bold shadow-xl"
+                  >
+                    <Volume2 className="w-4 h-4" />
+                    <span>Activar sonido (sincronizado)</span>
+                  </button>
+                )}
+              </>
+            ) : serverGroup === 'direct' && !activeDirectUrl ? (
+              <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center bg-gradient-to-b from-[#12131d] to-black space-y-4">
+                <div className="w-12 h-12 rounded-2xl bg-[#e50914]/20 border border-[#e50914]/40 flex items-center justify-center">
+                  <Film className="w-6 h-6 text-[#e50914]" />
+                </div>
+                <div className="space-y-1 max-w-lg">
+                  <p className="text-sm sm:text-base font-bold text-white">
+                    {activeHtml5Preset.nombre} — Reproductor Sincronizado
+                  </p>
+                  <p className="text-xs text-zinc-400">
+                    {resolvingWorkerPreset
+                      ? 'Conectando stream HTML5 de máxima calidad...'
+                      : 'Pega abajo la URL directa del vídeo (.mp4 / .m3u8 / .webm) para verlo al mismo segundo entre hasta 10 personas, o elige un servidor embed alternativo.'}
+                  </p>
+                </div>
+              </div>
             ) : activeIframeUrl ? (
               <iframe
                 src={activeIframeUrl}
@@ -944,7 +1528,7 @@ export function PlayerModal({
               <div className="w-full h-full flex items-center justify-center text-sm text-zinc-400">
                 {imdbLoading
                   ? 'Buscando servidor doblado al español...'
-                  : 'Selecciona un servidor abajo o pega una URL directa <video>.'}
+                  : 'Selecciona un reproductor HTML5 o embed debajo.'}
               </div>
             )}
           </div>
@@ -952,13 +1536,17 @@ export function PlayerModal({
           {/* Synchronized Playback Controls Bar */}
           <div className="bg-[#11121a] border-t border-white/10 px-4 sm:px-6 py-3 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
                 <button
                   type="button"
                   onClick={handleTogglePlayPause}
                   className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-white hover:bg-zinc-200 text-black text-xs font-bold transition-colors whitespace-nowrap"
                 >
-                  {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 fill-current" />}
+                  {isPlaying ? (
+                    <Pause className="w-3.5 h-3.5" />
+                  ) : (
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                  )}
                   <span>{isPlaying ? 'Pausar' : 'Reanudar'}</span>
                 </button>
 
@@ -972,18 +1560,32 @@ export function PlayerModal({
                 <button
                   type="button"
                   onClick={() => handleSeekDelta(-10)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-xs font-semibold font-mono-nums transition-colors"
+                  className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-xs font-semibold font-mono-nums transition-colors"
+                >
+                  -10s
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSeekDelta(-5)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-white text-xs font-bold font-mono-nums border border-white/10 transition-colors"
                 >
                   <RotateCcw className="w-3 h-3" />
-                  <span>-10s</span>
+                  <span>-5s</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSeekDelta(5)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#e50914] hover:bg-red-600 text-white text-xs font-bold font-mono-nums transition-colors"
+                >
+                  <span>+5s</span>
+                  <RotateCw className="w-3 h-3" />
                 </button>
                 <button
                   type="button"
                   onClick={() => handleSeekDelta(10)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-xs font-semibold font-mono-nums transition-colors"
+                  className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-xs font-semibold font-mono-nums transition-colors"
                 >
-                  <span>+10s</span>
-                  <RotateCw className="w-3 h-3" />
+                  +10s
                 </button>
                 <button
                   type="button"
@@ -994,20 +1596,54 @@ export function PlayerModal({
                 </button>
               </div>
 
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2.5">
+                {hlsQualities.length > 0 && serverGroup === 'direct' && (
+                  <select
+                    aria-label="Calidad de vídeo"
+                    value={selectedHlsLevel}
+                    onChange={(e) => {
+                      const lvl = Number(e.target.value);
+                      setSelectedHlsLevel(lvl);
+                      if (hlsRef.current) {
+                        hlsRef.current.currentLevel = lvl;
+                      }
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-zinc-900 border border-white/15 text-xs text-white font-semibold focus:outline-none"
+                  >
+                    <option value={-1}>Calidad Auto (Máx.)</option>
+                    {hlsQualities.map((q) => (
+                      <option key={q.levelIndex} value={q.levelIndex}>
+                        {q.label}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
                 <span className="font-mono-nums text-xs sm:text-sm font-semibold text-white">
                   {formatClock(displayClockSec)}
                   {durationSeconds > 0 ? ` / ${formatClock(durationSeconds)}` : ''}
                 </span>
+
                 {roomId && (
-                  <button
-                    type="button"
-                    onClick={handleCopyRoomLink}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium"
-                  >
-                    <Link2 className="w-3.5 h-3.5" />
-                    <span>Copiar enlace</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleManualResync}
+                      title="Resincronizar al segundo de la sala"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Resincronizar</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCopyRoomLink}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium"
+                    >
+                      <Link2 className="w-3.5 h-3.5" />
+                      <span>Copiar enlace</span>
+                    </button>
+                  </>
                 )}
               </div>
             </div>
@@ -1024,12 +1660,104 @@ export function PlayerModal({
             />
           </div>
 
-          {/* Servers Panel (Dubbed Left / Subbed Right + Direct <video> Input) */}
-          <div className="bg-[#0c0d14] border-t border-white/10 px-4 sm:px-6 py-4 space-y-3">
+          {/* 3 Dedicated HTML5 Synced Servers + Embed Fallback Panel */}
+          <div className="bg-[#0c0d14] border-t border-white/10 px-4 sm:px-6 py-4 space-y-4">
+            {/* 3 HTML5 Watch2Together Servers */}
+            <div className="rounded-2xl border border-[#e50914]/35 bg-gradient-to-br from-[#17121c] to-[#11131d] p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Captions className="w-4 h-4 text-[#e50914]" />
+                  <h3 className="text-xs sm:text-sm font-bold text-white">
+                    3 Reproductores HTML5 Sincronizados · Máxima Calidad
+                  </h3>
+                </div>
+                <span className="text-[11px] text-emerald-300 font-medium">
+                  Play / Pausa / +5s exactos para hasta 10 personas
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                {HTML5_PRESETS.map((preset) => {
+                  const isActive =
+                    serverGroup === 'direct' && serverIdx === preset.serverIdx;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => handleSelectHtml5Preset(preset.serverIdx)}
+                      className={`text-left p-3 rounded-xl border transition-all ${
+                        isActive
+                          ? 'bg-[#e50914] border-red-400 text-white shadow-lg shadow-red-950/40'
+                          : 'bg-[#171a26] hover:bg-[#1e2233] border-white/10 text-zinc-200'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold">{preset.shortLabel}</span>
+                        <span
+                          className={`text-[10px] font-mono-nums px-1.5 py-0.5 rounded ${
+                            isActive ? 'bg-black/30 text-white' : 'bg-black/40 text-zinc-300'
+                          }`}
+                        >
+                          {preset.langTag}
+                        </span>
+                      </div>
+                      <p
+                        className={`text-[11px] mt-1 line-clamp-2 ${
+                          isActive ? 'text-white/90' : 'text-zinc-400'
+                        }`}
+                      >
+                        {preset.description}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Direct HTML5 Video + Subtitles Input Bar */}
+              <form
+                onSubmit={handleLoadDirectVideo}
+                className="grid grid-cols-1 md:grid-cols-12 gap-2 pt-1"
+              >
+                <input
+                  type="url"
+                  value={directUrlInput}
+                  onChange={(e) => setDirectUrlInput(e.target.value)}
+                  placeholder="URL del vídeo HTML5 (.mp4, .m3u8 HLS o .webm) en máxima calidad..."
+                  className={`${
+                    activeHtml5Preset.subtitleEnabled ? 'md:col-span-6' : 'md:col-span-9'
+                  } px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/15 text-xs text-white placeholder-zinc-500 focus:outline-none focus:ring-1 focus:ring-white/30`}
+                />
+                {activeHtml5Preset.subtitleEnabled && (
+                  <input
+                    type="url"
+                    value={subtitleUrlInput}
+                    onChange={(e) => setSubtitleUrlInput(e.target.value)}
+                    placeholder={
+                      activeHtml5Preset.modeKey === 'sub-ar'
+                        ? 'URL subtítulos Árabe (.vtt / .srt) opcional...'
+                        : 'URL subtítulos Español (.vtt / .srt) opcional...'
+                    }
+                    className="md:col-span-4 px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/15 text-xs text-white placeholder-zinc-500 focus:outline-none focus:ring-1 focus:ring-white/30"
+                  />
+                )}
+                <button
+                  type="submit"
+                  className={`${
+                    activeHtml5Preset.subtitleEnabled ? 'md:col-span-2' : 'md:col-span-3'
+                  } px-4 py-2 rounded-xl bg-white hover:bg-zinc-200 text-xs font-bold text-black whitespace-nowrap transition-colors`}
+                >
+                  Cargar HTML5
+                </button>
+              </form>
+            </div>
+
+            {/* Alternative Embed Servers */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div className="rounded-xl border border-emerald-500/25 bg-[#121622]/90 p-3 space-y-2">
                 <div className="flex items-center justify-between text-xs">
-                  <span className="font-semibold text-emerald-300">Servidores Doblados (ES / LAT)</span>
+                  <span className="font-semibold text-emerald-300">
+                    Servidores Embed Doblados (ES / LAT)
+                  </span>
                   <span className="text-[11px] text-emerald-400/80">Castellano · Latino</span>
                 </div>
                 <div className="flex flex-wrap gap-2">
@@ -1056,7 +1784,9 @@ export function PlayerModal({
 
               <div className="rounded-xl border border-indigo-400/25 bg-[#121622]/90 p-3 space-y-2">
                 <div className="flex items-center justify-between text-xs">
-                  <span className="font-semibold text-indigo-300">Servidores Subtitulados (VO / SUB)</span>
+                  <span className="font-semibold text-indigo-300">
+                    Servidores Embed Subtitulados (VO / SUB)
+                  </span>
                   <span className="text-[11px] text-indigo-300/80">Sub Español · VOSE</span>
                 </div>
                 <div className="flex flex-wrap gap-2">
@@ -1082,23 +1812,6 @@ export function PlayerModal({
               </div>
             </div>
 
-            {/* Direct <video> Stream Bar (for MP4/WebM/Worker streams with exact second-by-second sync) */}
-            <form onSubmit={handleLoadDirectVideo} className="flex flex-col sm:flex-row gap-2 pt-1">
-              <input
-                type="url"
-                value={directUrlInput}
-                onChange={(e) => setDirectUrlInput(e.target.value)}
-                placeholder="URL directa HTML5 <video> (MP4/WebM/Worker) para sincronización exacta..."
-                className="flex-1 px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/10 text-xs text-white placeholder-zinc-500 focus:outline-none focus:ring-1 focus:ring-white/25"
-              />
-              <button
-                type="submit"
-                className="px-4 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-xs font-semibold text-white whitespace-nowrap"
-              >
-                Cargar &lt;video&gt; directo
-              </button>
-            </form>
-
             {/* TV Episode Pills */}
             {tipo === 'tv' && episodes.length > 0 && (
               <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-1">
@@ -1120,7 +1833,9 @@ export function PlayerModal({
                         });
                       }}
                       className={`px-2.5 py-1 rounded-md text-xs font-mono-nums shrink-0 ${
-                        active ? 'bg-white text-black font-bold' : 'bg-zinc-900 text-zinc-300 hover:bg-zinc-800'
+                        active
+                          ? 'bg-white text-black font-bold'
+                          : 'bg-zinc-900 text-zinc-300 hover:bg-zinc-800'
                       }`}
                     >
                       E{epNum}
@@ -1141,7 +1856,7 @@ export function PlayerModal({
                 <div className="flex items-center gap-2">
                   <Users className="w-4 h-4 text-[#e50914]" />
                   <h3 className="text-xs font-bold text-white">
-                    En sala ({participants.length})
+                    En sala ({participants.length} / {MAX_WATCH_ROOM_PARTICIPANTS})
                   </h3>
                 </div>
                 <button
@@ -1158,8 +1873,8 @@ export function PlayerModal({
                 </button>
               </div>
 
-              <div className="space-y-1.5 max-h-36 overflow-y-auto">
-                {participants.map((p) => (
+              <div className="space-y-1.5 max-h-44 overflow-y-auto">
+                {participants.slice(0, MAX_WATCH_ROOM_PARTICIPANTS).map((p) => (
                   <div key={p.uid} className="flex items-center justify-between gap-2 text-xs">
                     <div className="flex items-center gap-2 min-w-0">
                       <AvatarImage src={p.photoUrl} name={p.displayName} sizeClass="w-6 h-6" />
@@ -1185,7 +1900,9 @@ export function PlayerModal({
                   <div key={msg.id} className="flex items-start gap-2">
                     <AvatarImage src={msg.senderPhoto} name={msg.senderName} sizeClass="w-6 h-6" />
                     <div className="min-w-0 flex-1">
-                      <span className="text-[11px] font-semibold text-zinc-300">{msg.senderName}</span>
+                      <span className="text-[11px] font-semibold text-zinc-300">
+                        {msg.senderName}
+                      </span>
                       <p className="text-xs text-zinc-100 break-words">{msg.text}</p>
                     </div>
                   </div>
@@ -1194,7 +1911,10 @@ export function PlayerModal({
               <div ref={roomChatEndRef} />
             </div>
 
-            <form onSubmit={handleSendRoomChat} className="p-3 border-t border-white/10 flex items-center gap-2">
+            <form
+              onSubmit={handleSendRoomChat}
+              className="p-3 border-t border-white/10 flex items-center gap-2"
+            >
               <input
                 type="text"
                 maxLength={1000}
@@ -1205,7 +1925,7 @@ export function PlayerModal({
               />
               <button
                 type="submit"
-                disabled={!roomChatText.trim()}
+                disabled={!roomChatText.trim() || roomFull}
                 aria-label="Enviar mensaje a sala"
                 className="w-9 h-9 rounded-xl bg-white hover:bg-zinc-200 text-black flex items-center justify-center disabled:opacity-40 shrink-0"
               >

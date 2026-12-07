@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { PROVEEDORES, resolveProviderUrl } from '../src/config/providers.ts';
+import { HTML5_PRESETS, PROVEEDORES, getHtml5PresetByIdx, resolveProviderUrl } from '../src/config/providers.ts';
 import { sanitizeHttpUrl, sortedPairId, isValidUsername } from '../src/utils/security.ts';
 
 test('index.html has CSP, no-referrer, and contains zero plaintext video provider domains or TMDB keys', () => {
@@ -47,6 +47,18 @@ test('all 8 runtime-decoded providers split 4 dubbed / 4 subbed and generate exp
     resolveProviderUrl(PROVEEDORES[0], 'tv', 1396, 2, 5, 'tt0903747'),
     'https://embed69.org/f/tt0903747-2x05'
   );
+});
+
+test('HTML5 Watch2Together presets expose Sub ES, Sub AR, and Dub ES', () => {
+  assert.equal(HTML5_PRESETS.length, 3);
+  assert.equal(getHtml5PresetByIdx(0).modeKey, 'sub-es');
+  assert.equal(getHtml5PresetByIdx(0).trackLang, 'es');
+  assert.equal(getHtml5PresetByIdx(0).subtitleEnabled, true);
+  assert.equal(getHtml5PresetByIdx(1).modeKey, 'sub-ar');
+  assert.equal(getHtml5PresetByIdx(1).trackLang, 'ar');
+  assert.equal(getHtml5PresetByIdx(1).subtitleEnabled, true);
+  assert.equal(getHtml5PresetByIdx(2).modeKey, 'dub-es');
+  assert.equal(getHtml5PresetByIdx(2).subtitleEnabled, false);
 });
 
 test('sortedPairId and username validation behave deterministically', () => {

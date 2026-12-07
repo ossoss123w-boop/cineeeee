@@ -11,6 +11,7 @@ import {
   getFirestore,
   type Firestore,
 } from 'firebase/firestore';
+import appletConfig from '../../firebase-applet-config.json';
 import rawConfig from './firebase-config.json';
 
 export enum OperationType {
@@ -51,14 +52,34 @@ interface EnvLike {
 
 const env = ((import.meta as unknown as { env?: EnvLike }).env || {}) as EnvLike;
 
+function cleanProjectId(val: string | undefined): string {
+  if (!val || val.includes('remixed-project-id')) return '';
+  return val;
+}
+
 export const firebaseConfig = {
-  apiKey: env.VITE_FIREBASE_API_KEY || rawConfig.apiKey || '',
-  authDomain: env.VITE_FIREBASE_AUTH_DOMAIN || rawConfig.authDomain || '',
-  projectId: env.VITE_FIREBASE_PROJECT_ID || rawConfig.projectId || '',
-  storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET || rawConfig.storageBucket || '',
-  messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID || rawConfig.messagingSenderId || '',
-  appId: env.VITE_FIREBASE_APP_ID || rawConfig.appId || '',
-  firestoreDatabaseId: env.VITE_FIREBASE_DATABASE_ID || rawConfig.firestoreDatabaseId || '(default)',
+  apiKey: env.VITE_FIREBASE_API_KEY || rawConfig.apiKey || appletConfig.apiKey || '',
+  authDomain: env.VITE_FIREBASE_AUTH_DOMAIN || rawConfig.authDomain || appletConfig.authDomain || '',
+  projectId:
+    cleanProjectId(env.VITE_FIREBASE_PROJECT_ID) ||
+    cleanProjectId(rawConfig.projectId) ||
+    cleanProjectId(appletConfig.projectId) ||
+    '',
+  storageBucket:
+    env.VITE_FIREBASE_STORAGE_BUCKET || rawConfig.storageBucket || appletConfig.storageBucket || '',
+  messagingSenderId:
+    env.VITE_FIREBASE_MESSAGING_SENDER_ID ||
+    rawConfig.messagingSenderId ||
+    appletConfig.messagingSenderId ||
+    '',
+  appId: env.VITE_FIREBASE_APP_ID || rawConfig.appId || appletConfig.appId || '',
+  firestoreDatabaseId:
+    env.VITE_FIREBASE_DATABASE_ID ||
+    (rawConfig.firestoreDatabaseId && rawConfig.firestoreDatabaseId !== '(default)'
+      ? rawConfig.firestoreDatabaseId
+      : '') ||
+    appletConfig.firestoreDatabaseId ||
+    '(default)',
 };
 
 export function isFirebaseConfigured(): boolean {
@@ -66,8 +87,7 @@ export function isFirebaseConfigured(): boolean {
     firebaseConfig.apiKey &&
       firebaseConfig.authDomain &&
       firebaseConfig.projectId &&
-      firebaseConfig.appId &&
-      !firebaseConfig.projectId.includes('remixed-project-id')
+      firebaseConfig.appId
   );
 }
 

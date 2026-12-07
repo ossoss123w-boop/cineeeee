@@ -159,17 +159,19 @@
         "serverGroup": { "type": "string", "enum": ["dub", "sub", "direct"] },
         "serverIdx": { "type": "number" },
         "serverLabel": { "type": "string", "maxLength": 80 },
-        "serverUrl": { "type": "string", "maxLength": 500 },
+        "serverUrl": { "type": "string", "maxLength": 1000 },
+        "subtitleUrl": { "type": "string", "maxLength": 1000 },
         "isPlaying": { "type": "boolean" },
         "positionSeconds": { "type": "number" },
         "durationSeconds": { "type": "number" },
         "playbackUpdatedAtMs": { "type": "number" },
+        "syncSeq": { "type": "number" },
         "lastUpdatedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "lastUpdatedByName": { "type": "string", "minLength": 1, "maxLength": 50 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["roomId", "hostUid", "hostName", "title", "mediaType", "tmdbId", "imdbId", "posterPath", "season", "episode", "serverGroup", "serverIdx", "serverLabel", "serverUrl", "isPlaying", "positionSeconds", "durationSeconds", "playbackUpdatedAtMs", "lastUpdatedByUid", "lastUpdatedByName", "createdAt", "updatedAt"]
+      "required": ["roomId", "hostUid", "hostName", "title", "mediaType", "tmdbId", "imdbId", "posterPath", "season", "episode", "serverGroup", "serverIdx", "serverLabel", "serverUrl", "subtitleUrl", "isPlaying", "positionSeconds", "durationSeconds", "playbackUpdatedAtMs", "syncSeq", "lastUpdatedByUid", "lastUpdatedByName", "createdAt", "updatedAt"]
     },
     "WatchRoomParticipant": {
       "title": "WatchRoomParticipant",

@@ -12,7 +12,11 @@ import { Navbar } from './components/Navbar';
 import { PlayerModal } from './components/PlayerModal';
 import { SearchModal } from './components/SearchModal';
 import { WatchLobbyModal } from './components/WatchLobbyModal';
-import { PROVEEDOR_DEFECTO, getProviderLocation, resolveProviderUrl } from './config/providers';
+import {
+  HTML5_PRESETS,
+  PROVEEDOR_DEFECTO,
+  resolveWorkerHtml5Source,
+} from './config/providers';
 import { getDefaultTmdbKey, getMediaType, getTitle, resolveImdbId, tmdbFetch } from './config/tmdb';
 import {
   auth,
@@ -591,8 +595,15 @@ export default function App() {
     const season = opts?.season || 1;
     const episode = opts?.episode || 1;
     const imdbId = opts?.imdbId || (await resolveImdbId(mediaType, chosen.id, apiKey, tmdbLang));
-    const loc = getProviderLocation(defaultProvider);
-    const serverUrl = resolveProviderUrl(loc.provider, mediaType, chosen.id, season, episode, imdbId);
+    const defaultHtml5 = HTML5_PRESETS[0];
+    const workerHtml5 = await resolveWorkerHtml5Source({
+      tipo: mediaType,
+      tmdbId: chosen.id,
+      season,
+      episode,
+      imdbId,
+      mode: defaultHtml5.modeKey,
+    });
     const roomId = generateRoomCode();
     const title = getTitle(chosen);
 
@@ -608,10 +619,11 @@ export default function App() {
         posterPath: chosen.poster_path || '',
         season,
         episode,
-        serverGroup: loc.serverGroup,
-        serverIdx: loc.serverIdx,
-        serverLabel: loc.provider.nombre,
-        serverUrl,
+        serverGroup: 'direct',
+        serverIdx: defaultHtml5.serverIdx,
+        serverLabel: defaultHtml5.nombre,
+        serverUrl: workerHtml5?.videoUrl || '',
+        subtitleUrl: workerHtml5?.subtitleUrl || '',
         positionSeconds: 0,
         durationSeconds: 0,
       });
@@ -645,6 +657,7 @@ export default function App() {
     serverIdx: number;
     serverLabel: string;
     serverUrl: string;
+    subtitleUrl?: string;
     positionSeconds: number;
     durationSeconds: number;
   }) => {
@@ -674,6 +687,7 @@ export default function App() {
         serverIdx: opts.serverIdx,
         serverLabel: opts.serverLabel,
         serverUrl: opts.serverUrl,
+        subtitleUrl: opts.subtitleUrl || '',
         positionSeconds: opts.positionSeconds,
         durationSeconds: opts.durationSeconds,
       });

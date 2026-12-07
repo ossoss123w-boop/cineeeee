@@ -219,3 +219,15 @@
     animation: none !important;
   }
 }
+
+/* Subtítulos HTML5 nítidos para Español y Árabe */
+video::cue {
+  color: #ffffff;
+  background-color: rgba(8, 8, 12, 0.78);
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.95);
+  font-family: 'Plus Jakarta Sans', 'Noto Sans Arabic', system-ui, sans-serif;
+  font-size: 1.05em;
+  line-height: 1.45;
+  padding: 2px 8px;
+}
+

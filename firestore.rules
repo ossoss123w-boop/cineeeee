@@ -37,7 +37,7 @@ service cloud.firestore {
     }
 
     function isValidHttpOrEmpty(url) {
-      return url is string && url.size() <= 500 && (url == '' || url.matches('^https?://[^\\s]+$'));
+      return url is string && url.size() <= 1000 && (url == '' || url.matches('^https?://[^\\s]+$'));
     }
 
     function isValidParticipantsPair(list) {
@@ -177,8 +177,8 @@ service cloud.firestore {
     }
 
     function isValidWatchRoom(data, roomId) {
-      return data.keys().hasAll(['roomId', 'hostUid', 'hostName', 'title', 'mediaType', 'tmdbId', 'imdbId', 'posterPath', 'season', 'episode', 'serverGroup', 'serverIdx', 'serverLabel', 'serverUrl', 'isPlaying', 'positionSeconds', 'durationSeconds', 'playbackUpdatedAtMs', 'lastUpdatedByUid', 'lastUpdatedByName', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['roomId', 'hostUid', 'hostName', 'title', 'mediaType', 'tmdbId', 'imdbId', 'posterPath', 'season', 'episode', 'serverGroup', 'serverIdx', 'serverLabel', 'serverUrl', 'isPlaying', 'positionSeconds', 'durationSeconds', 'playbackUpdatedAtMs', 'lastUpdatedByUid', 'lastUpdatedByName', 'createdAt', 'updatedAt'])
+      return data.keys().hasAll(['roomId', 'hostUid', 'hostName', 'title', 'mediaType', 'tmdbId', 'imdbId', 'posterPath', 'season', 'episode', 'serverGroup', 'serverIdx', 'serverLabel', 'serverUrl', 'subtitleUrl', 'isPlaying', 'positionSeconds', 'durationSeconds', 'playbackUpdatedAtMs', 'syncSeq', 'lastUpdatedByUid', 'lastUpdatedByName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['roomId', 'hostUid', 'hostName', 'title', 'mediaType', 'tmdbId', 'imdbId', 'posterPath', 'season', 'episode', 'serverGroup', 'serverIdx', 'serverLabel', 'serverUrl', 'subtitleUrl', 'isPlaying', 'positionSeconds', 'durationSeconds', 'playbackUpdatedAtMs', 'syncSeq', 'lastUpdatedByUid', 'lastUpdatedByName', 'createdAt', 'updatedAt'])
         && data.roomId is string && data.roomId == roomId
         && data.hostUid is string && data.hostUid.size() >= 1 && data.hostUid.size() <= 128
         && data.hostName is string && data.hostName.size() >= 1 && data.hostName.size() <= 50
@@ -193,10 +193,12 @@ service cloud.firestore {
         && data.serverIdx is number && data.serverIdx >= 0 && data.serverIdx <= 50
         && data.serverLabel is string && data.serverLabel.size() >= 1 && data.serverLabel.size() <= 80
         && isValidHttpOrEmpty(data.serverUrl)
+        && isValidHttpOrEmpty(data.subtitleUrl)
         && data.isPlaying is bool
         && data.positionSeconds is number && data.positionSeconds >= 0 && data.positionSeconds <= 86400
         && data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 86400
         && data.playbackUpdatedAtMs is number && data.playbackUpdatedAtMs >= 0
+        && data.syncSeq is number && data.syncSeq >= 0 && data.syncSeq <= 1000000000
         && data.lastUpdatedByUid is string && data.lastUpdatedByUid == request.auth.uid
         && data.lastUpdatedByName is string && data.lastUpdatedByName.size() >= 1 && data.lastUpdatedByName.size() <= 50
         && data.createdAt is timestamp
@@ -402,8 +404,8 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'title', 'mediaType', 'tmdbId', 'imdbId', 'posterPath', 'season', 'episode',
-          'serverGroup', 'serverIdx', 'serverLabel', 'serverUrl',
-          'isPlaying', 'positionSeconds', 'durationSeconds', 'playbackUpdatedAtMs',
+          'serverGroup', 'serverIdx', 'serverLabel', 'serverUrl', 'subtitleUrl',
+          'isPlaying', 'positionSeconds', 'durationSeconds', 'playbackUpdatedAtMs', 'syncSeq',
           'lastUpdatedByUid', 'lastUpdatedByName', 'updatedAt'
         ]);
       allow delete: if isSignedIn() && isValidId(roomId)
@@ -411,7 +413,7 @@ service cloud.firestore {
 
       match /participants/{uid} {
         allow get: if isSignedIn() && isValidId(roomId) && isValidId(uid);
-        allow list: if isSignedIn() && resource.data.roomId == roomId && request.query.limit <= 50;
+        allow list: if isSignedIn() && resource.data.roomId == roomId && request.query.limit <= 20;
         allow create: if isOwner(uid) && isValidId(roomId) && isValidId(uid)
           && isValidWatchParticipant(incoming(), roomId, uid)
           && incoming().joinedAt == request.time

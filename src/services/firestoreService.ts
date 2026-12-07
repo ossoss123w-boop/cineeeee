@@ -696,6 +696,8 @@ export async function sendPrivateChatMessage(
 // Watch2Together Rooms
 // ============================================================
 
+export const MAX_WATCH_ROOM_PARTICIPANTS = 10;
+
 export async function createWatchRoom(input: {
   roomId: string;
   hostUid: string;
@@ -711,6 +713,7 @@ export async function createWatchRoom(input: {
   serverIdx: number;
   serverLabel: string;
   serverUrl: string;
+  subtitleUrl?: string;
   positionSeconds: number;
   durationSeconds: number;
 }): Promise<void> {
@@ -730,12 +733,14 @@ export async function createWatchRoom(input: {
       episode: Math.floor(clampNum(input.episode, 1, 5000, 1)),
       serverGroup: input.serverGroup,
       serverIdx: Math.floor(clampNum(input.serverIdx, 0, 50, 0)),
-      serverLabel: clampString(input.serverLabel, 80) || 'VidLink',
+      serverLabel: clampString(input.serverLabel, 80) || 'HTML5 · Subtítulos Español',
       serverUrl: sanitizeHttpUrl(input.serverUrl),
+      subtitleUrl: sanitizeHttpUrl(input.subtitleUrl || ''),
       isPlaying: false,
       positionSeconds: clampNum(input.positionSeconds, 0, 86400, 0),
       durationSeconds: clampNum(input.durationSeconds, 0, 86400, 0),
       playbackUpdatedAtMs: Date.now(),
+      syncSeq: 1,
       lastUpdatedByUid: input.hostUid,
       lastUpdatedByName: clampString(input.hostName, 50) || 'Anfitrión',
       createdAt: serverTimestamp(),
@@ -790,10 +795,12 @@ export async function updateWatchRoomState(
       | 'serverIdx'
       | 'serverLabel'
       | 'serverUrl'
+      | 'subtitleUrl'
       | 'isPlaying'
       | 'positionSeconds'
       | 'durationSeconds'
       | 'playbackUpdatedAtMs'
+      | 'syncSeq'
     >
   >
 ): Promise<void> {
@@ -813,8 +820,9 @@ export async function updateWatchRoomState(
   if (patch.episode !== undefined) safePatch.episode = Math.floor(clampNum(patch.episode, 1, 5000, 1));
   if (patch.serverGroup !== undefined) safePatch.serverGroup = patch.serverGroup;
   if (patch.serverIdx !== undefined) safePatch.serverIdx = Math.floor(clampNum(patch.serverIdx, 0, 50, 0));
-  if (patch.serverLabel !== undefined) safePatch.serverLabel = clampString(patch.serverLabel, 80) || 'VidLink';
+  if (patch.serverLabel !== undefined) safePatch.serverLabel = clampString(patch.serverLabel, 80) || 'HTML5';
   if (patch.serverUrl !== undefined) safePatch.serverUrl = sanitizeHttpUrl(patch.serverUrl);
+  if (patch.subtitleUrl !== undefined) safePatch.subtitleUrl = sanitizeHttpUrl(patch.subtitleUrl);
   if (patch.isPlaying !== undefined) safePatch.isPlaying = Boolean(patch.isPlaying);
   if (patch.positionSeconds !== undefined) {
     safePatch.positionSeconds = clampNum(patch.positionSeconds, 0, 86400, 0);
@@ -824,6 +832,9 @@ export async function updateWatchRoomState(
   }
   if (patch.playbackUpdatedAtMs !== undefined) {
     safePatch.playbackUpdatedAtMs = clampNum(patch.playbackUpdatedAtMs, 0, Number.MAX_SAFE_INTEGER, Date.now());
+  }
+  if (patch.syncSeq !== undefined) {
+    safePatch.syncSeq = Math.floor(clampNum(patch.syncSeq, 0, 1000000000, 1));
   }
 
   try {
@@ -853,6 +864,32 @@ export async function upsertWatchParticipant(
     snap = await getDoc(ref);
   } catch (err) {
     handleFirestoreError(err, OperationType.GET, path);
+  }
+
+  if (!snap.exists()) {
+    // Enforce max 10 active participants in Watch2Together
+    try {
+      const partSnap = await getDocs(
+        query(
+          collection(firestore, 'watchRooms', roomId, 'participants'),
+          where('roomId', '==', roomId),
+          limit(20)
+        )
+      );
+      const nowMs = Date.now();
+      const activeOthers = partSnap.docs.filter((d) => {
+        if (d.id === participant.uid) return false;
+        const data = d.data() as WatchRoomParticipant;
+        const seenMs = (data.lastSeenAt as { toMillis?: () => number } | undefined)?.toMillis?.() ?? 0;
+        return seenMs === 0 || nowMs - seenMs < 180000;
+      });
+      if (activeOthers.length >= MAX_WATCH_ROOM_PARTICIPANTS) {
+        throw new Error('room-full');
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message === 'room-full') throw err;
+      // Ignore query errors here and allow setDoc rules to guard
+    }
   }
 
   try {
@@ -900,7 +937,7 @@ export function subscribeWatchParticipants(
   const q = query(
     collection(firestore, 'watchRooms', roomId, 'participants'),
     where('roomId', '==', roomId),
-    limit(50)
+    limit(20)
   );
   return onSnapshot(
     q,

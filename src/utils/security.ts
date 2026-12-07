@@ -101,6 +101,12 @@ export function translateFirebaseError(error: unknown): string {
   if (lower.includes('auth/popup-blocked')) {
     return 'El navegador bloqueó la ventana emergente de Google. Permite ventanas emergentes e inténtalo otra vez.';
   }
+  if (lower.includes('auth/operation-not-allowed')) {
+    return 'El acceso con correo y contraseña aún no está activado. Usa «Continuar con Google» o actívalo en Authentication → Sign-in method.';
+  }
+  if (lower.includes('auth/unauthorized-domain')) {
+    return 'Este dominio aún no está autorizado para iniciar sesión. Añádelo en Firebase Console → Authentication → Settings → Authorized domains.';
+  }
   if (lower.includes('auth/too-many-requests')) {
     return 'Demasiados intentos seguidos. Espera unos minutos antes de volver a intentarlo.';
   }
@@ -112,6 +118,9 @@ export function translateFirebaseError(error: unknown): string {
   }
   if (lower.includes('username-taken')) {
     return 'Ese nombre de usuario (@usuario) ya está ocupado. Elige otro distinto.';
+  }
+  if (lower.includes('room-full')) {
+    return 'Esta sala Watch2Together está llena (máximo 10 personas).';
   }
   if (lower.includes('not-verified')) {
     return 'Debes verificar tu correo electrónico antes de continuar.';

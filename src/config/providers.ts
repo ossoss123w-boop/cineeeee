@@ -1,4 +1,4 @@
-import type { MediaType, ProviderConfig, ServerGroup } from '../types/app';
+import type { Html5PresetConfig, MediaType, ProviderConfig, ServerGroup } from '../types/app';
 import { sanitizeHttpUrl } from '../utils/security';
 
 const SALT = 73;
@@ -25,6 +25,85 @@ const EP = {
 export function getWorkerProxyBase(): string {
   const envVal = (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_WORKER_PROXY_URL;
   return sanitizeHttpUrl(envVal || '');
+}
+
+/**
+ * 3 Dedicated HTML5 <video> Watch2Together Servers (max quality + synced playback for up to 10 viewers)
+ */
+export const HTML5_PRESETS: Html5PresetConfig[] = [
+  {
+    id: 'html5-sub-es',
+    serverIdx: 0,
+    modeKey: 'sub-es',
+    nombre: 'HTML5 · Subtítulos Español',
+    shortLabel: 'HTML5 #1 · Sub Español',
+    langTag: 'SUB ES · 1080p',
+    trackLang: 'es',
+    trackLabel: 'Español',
+    subtitleEnabled: true,
+    qualityBadge: 'Máx. calidad (4K/1080p)',
+    description: 'Reproductor HTML5 sincronizado con pista de subtítulos en Español (.vtt / .srt).',
+  },
+  {
+    id: 'html5-sub-ar',
+    serverIdx: 1,
+    modeKey: 'sub-ar',
+    nombre: 'HTML5 · Subtítulos Árabe',
+    shortLabel: 'HTML5 #2 · Sub Árabe',
+    langTag: 'SUB AR · 1080p',
+    trackLang: 'ar',
+    trackLabel: 'العربية (Árabe)',
+    subtitleEnabled: true,
+    qualityBadge: 'Máx. calidad (4K/1080p)',
+    description: 'Reproductor HTML5 sincronizado con pista de subtítulos en Árabe (.vtt / .srt).',
+  },
+  {
+    id: 'html5-dub-es',
+    serverIdx: 2,
+    modeKey: 'dub-es',
+    nombre: 'HTML5 · Doblaje Español',
+    shortLabel: 'HTML5 #3 · Doblado ES',
+    langTag: 'DOBLADO ES · 1080p',
+    trackLang: 'es',
+    trackLabel: 'Audio Español',
+    subtitleEnabled: false,
+    qualityBadge: 'Máx. calidad (4K/1080p)',
+    description: 'Reproductor HTML5 sincronizado con audio doblado al Español (Castellano / LAT).',
+  },
+];
+
+export function getHtml5PresetByIdx(idx: number): Html5PresetConfig {
+  return HTML5_PRESETS.find((p) => p.serverIdx === idx) || HTML5_PRESETS[0];
+}
+
+export async function resolveWorkerHtml5Source(params: {
+  tipo: MediaType;
+  tmdbId: number;
+  season: number;
+  episode: number;
+  imdbId?: string;
+  mode: 'sub-es' | 'sub-ar' | 'dub-es';
+}): Promise<{ videoUrl: string; subtitleUrl: string } | null> {
+  const worker = getWorkerProxyBase();
+  if (!worker || !params.tmdbId) return null;
+  try {
+    const url = new URL(`${worker.replace(/\/+$/, '')}/html5`);
+    url.searchParams.set('type', params.tipo);
+    url.searchParams.set('tmdb', String(params.tmdbId));
+    url.searchParams.set('s', String(params.season));
+    url.searchParams.set('e', String(params.episode));
+    url.searchParams.set('mode', params.mode);
+    if (params.imdbId) url.searchParams.set('imdb', params.imdbId);
+    const res = await fetch(url.toString());
+    if (!res.ok) return null;
+    const data = (await res.json()) as { videoUrl?: string; subtitleUrl?: string };
+    const videoUrl = sanitizeHttpUrl(data.videoUrl || '');
+    const subtitleUrl = sanitizeHttpUrl(data.subtitleUrl || '');
+    if (!videoUrl) return null;
+    return { videoUrl, subtitleUrl };
+  } catch {
+    return null;
+  }
 }
 
 export const PROVEEDORES: ProviderConfig[] = [

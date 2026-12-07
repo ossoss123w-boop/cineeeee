@@ -130,10 +130,12 @@ export interface WatchRoomDoc {
   serverIdx: number;
   serverLabel: string;
   serverUrl: string;
+  subtitleUrl?: string;
   isPlaying: boolean;
   positionSeconds: number;
   durationSeconds: number;
   playbackUpdatedAtMs: number;
+  syncSeq?: number;
   lastUpdatedByUid: string;
   lastUpdatedByName: string;
   createdAt?: unknown;
@@ -188,6 +190,20 @@ export interface ProviderConfig {
   ) => string;
 }
 
+export interface Html5PresetConfig {
+  id: 'html5-sub-es' | 'html5-sub-ar' | 'html5-dub-es';
+  serverIdx: 0 | 1 | 2;
+  modeKey: 'sub-es' | 'sub-ar' | 'dub-es';
+  nombre: string;
+  shortLabel: string;
+  langTag: string;
+  trackLang: 'es' | 'ar';
+  trackLabel: string;
+  subtitleEnabled: boolean;
+  qualityBadge: string;
+  description: string;
+}
+
 export interface PlayerTarget {
   tipo: MediaType;
   id: number;
@@ -200,5 +216,6 @@ export interface PlayerTarget {
   resumeSeconds?: number;
   preferredServerId?: string;
   directVideoUrl?: string;
+  directSubtitleUrl?: string;
   watchRoomId?: string;
 }
