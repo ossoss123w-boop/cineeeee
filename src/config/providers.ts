@@ -5,6 +5,7 @@ import type {
   MediaType,
   ProviderConfig,
   ServerGroup,
+  SpanishMirrorOption,
 } from '../types/app';
 import { sanitizeHttpUrl } from '../utils/security';
 
@@ -20,15 +21,7 @@ function decodeEndpoint(bytes: readonly number[]): string {
 
 const EP = {
   embed69: [33, 36, 35, 46, 22, 86, 92, 85, 228, 229, 237, 243, 249, 146, 146, 156, 214, 178, 160, 225, 179, 243],
-  vidlink: [33, 36, 35, 46, 22, 86, 92, 85, 247, 225, 235, 250, 244, 202, 192, 156, 201, 178, 168, 225],
-  vidnest: [33, 36, 35, 46, 22, 86, 92, 85, 247, 225, 235, 248, 248, 215, 223, 156, 223, 181, 169, 225],
-  vidrock: [33, 36, 35, 46, 22, 86, 92, 85, 247, 225, 235, 228, 242, 199, 192, 156, 215, 165, 179, 225],
-  autoembed: [33, 36, 35, 46, 22, 86, 92, 85, 224, 253, 251, 249, 248, 201, 201, 215, 221, 238, 170, 171, 250],
-  xpass: [33, 36, 35, 46, 22, 86, 92, 85, 241, 228, 238, 239, 179, 220, 219, 211, 202, 179, 233, 186, 186, 172, 204, 143, 222],
-  vidfast: [33, 36, 35, 46, 22, 86, 92, 85, 247, 225, 235, 240, 252, 215, 223, 156, 207, 163, 232],
-  apiplayer: [33, 36, 35, 46, 22, 86, 92, 85, 224, 248, 230, 230, 241, 197, 210, 215, 203, 238, 181, 187, 250, 185, 142, 136, 148, 156, 208],
-  anyembed: [33, 36, 35, 46, 22, 86, 92, 85, 224, 230, 246, 243, 240, 198, 206, 214, 151, 184, 190, 180, 250, 185, 142, 136, 148, 156, 208],
-  vidsrcsu: [33, 36, 35, 46, 22, 86, 92, 85, 247, 225, 235, 229, 239, 199, 133, 193, 204, 239, 162, 163, 183, 185, 135, 197],
+  vimeus: [33, 36, 35, 46, 22, 86, 92, 85, 247, 225, 226, 243, 232, 215, 133, 220, 220, 180, 232, 171, 250],
   vidsrc: [33, 36, 35, 46, 22, 86, 92, 85, 247, 225, 235, 229, 239, 199, 133, 193, 209, 239, 162, 163, 183, 185, 135, 197],
   vidprime: [33, 36, 35, 46, 22, 86, 92, 85, 247, 225, 235, 230, 239, 205, 198, 215, 151, 180, 168, 190, 250],
   viduki: [33, 36, 35, 46, 22, 86, 92, 85, 246, 255, 248, 184, 235, 205, 207, 199, 210, 169, 233, 160, 176, 168, 204, 219, 222],
@@ -42,7 +35,7 @@ export function getWorkerProxyBase(): string {
 
 /**
  * 5 Dedicated HTML5 <video> Watch2Together Servers:
- * Sub ES, Sub AR, and 3 Spanish-Dubbed mirrors (max quality + synced playback for up to 10 viewers)
+ * Sub ES, Sub AR, and 3 real Spanish-dubbed mirror priorities (LAT / ESP)
  */
 export const HTML5_PRESETS: Html5PresetConfig[] = [
   {
@@ -75,40 +68,40 @@ export const HTML5_PRESETS: Html5PresetConfig[] = [
     id: 'html5-dub-es',
     serverIdx: 2,
     modeKey: 'dub-es',
-    nombre: 'HTML5 · Doblaje Español (Principal)',
-    shortLabel: 'HTML5 #3 · Doblado ES 1',
+    nombre: 'HTML5 · Doblaje Español (Latino)',
+    shortLabel: 'HTML5 #3 · Latino HD',
     langTag: 'LAT / ESP',
     trackLang: 'es',
     trackLabel: 'Audio Español',
     subtitleEnabled: false,
     qualityBadge: 'Máx. calidad (4K/1080p)',
-    description: 'Espejo principal en español doblado (Latino / Castellano) con respaldo automático.',
+    description: 'Extrae audio real doblado (prioriza Latino) con respaldo Embed69 / Vimeus.',
   },
   {
     id: 'html5-dub-es-alt',
     serverIdx: 3,
     modeKey: 'dub-es-alt',
-    nombre: 'HTML5 · Doblaje Español (Espejo 2)',
-    shortLabel: 'HTML5 #4 · Doblado ES 2',
+    nombre: 'HTML5 · Doblaje Español (Castellano)',
+    shortLabel: 'HTML5 #4 · Castellano',
     langTag: 'ESP / LAT',
     trackLang: 'es',
     trackLabel: 'Audio Español',
     subtitleEnabled: false,
     qualityBadge: 'Máx. calidad (4K/1080p)',
-    description: 'Segundo espejo doblado (prioriza Castellano si existe o espejo Latino alternativo).',
+    description: 'Prioriza audio Castellano si existe o espejo Latino alternativo verificado.',
   },
   {
     id: 'html5-dub-es-multi',
     serverIdx: 4,
     modeKey: 'dub-es-multi',
-    nombre: 'HTML5 · Doblaje Español (Multi-Audio)',
-    shortLabel: 'HTML5 #5 · Doblado ES 3',
-    langTag: 'MULTI ES',
+    nombre: 'HTML5 · Doblaje Español (Espejo 3)',
+    shortLabel: 'HTML5 #5 · Espejo ES 3',
+    langTag: 'LAT / ESP',
     trackLang: 'es',
-    trackLabel: 'Multi-Audio',
+    trackLabel: 'Audio Español',
     subtitleEnabled: false,
     qualityBadge: 'Máx. calidad (4K/1080p)',
-    description: 'Tercer espejo multi-audio y respaldo HD automático para películas y series.',
+    description: 'Tercer espejo español real (VidHide / StreamWish / VOE) sin idiomas ajenos.',
   },
 ];
 
@@ -176,12 +169,12 @@ export async function resolveWorkerHtml5Source(params: {
       fallbackProviderId:
         data.fallbackProviderId ||
         (params.mode === 'dub-es'
-          ? 'embed69-es'
-          : params.mode === 'dub-es-alt'
-            ? 'vidnest-es'
-            : params.mode === 'dub-es-multi'
-              ? 'autoembed-es'
-              : 'vidsrc-sh'),
+          ? params.imdbId
+            ? 'embed69-es'
+            : 'vimeus-es'
+          : params.mode === 'dub-es-alt' || params.mode === 'dub-es-multi'
+            ? 'vimeus-es'
+            : 'vidsrc-sh'),
       mirrors,
     };
   } catch {
@@ -189,8 +182,47 @@ export async function resolveWorkerHtml5Source(params: {
   }
 }
 
+export async function resolveWorkerSpanishMirrors(params: {
+  tipo: MediaType;
+  tmdbId: number;
+  season: number;
+  episode: number;
+  imdbId?: string;
+}): Promise<SpanishMirrorOption[]> {
+  if (!params.tmdbId) return [];
+  const worker = getWorkerProxyBase();
+  const baseEndpoint = worker
+    ? `${worker.replace(/\/+$/, '')}/api/spanish-mirrors`
+    : `${window.location.origin}/api/spanish-mirrors`;
+
+  try {
+    const url = new URL(baseEndpoint);
+    url.searchParams.set('type', params.tipo);
+    url.searchParams.set('tmdb', String(params.tmdbId));
+    url.searchParams.set('s', String(params.season));
+    url.searchParams.set('e', String(params.episode));
+    if (params.imdbId) url.searchParams.set('imdb', params.imdbId);
+    const res = await fetch(url.toString());
+    if (!res.ok) return [];
+    const data = (await res.json()) as { mirrors?: SpanishMirrorOption[] };
+    const list = Array.isArray(data.mirrors) ? data.mirrors : [];
+    return list
+      .map((m, idx) => ({
+        id: typeof m?.id === 'string' && m.id ? m.id : `es-mirror-${idx}`,
+        label: typeof m?.label === 'string' && m.label ? m.label : `Español ${idx + 1}`,
+        lang: (m?.lang === 'ESP' ? 'ESP' : 'LAT') as 'LAT' | 'ESP',
+        server: typeof m?.server === 'string' && m.server ? m.server : 'Espejo',
+        quality: typeof m?.quality === 'string' && m.quality ? m.quality : 'HD',
+        embedUrl: sanitizeHttpUrl(m?.embedUrl || ''),
+      }))
+      .filter((m) => Boolean(m.embedUrl));
+  } catch {
+    return [];
+  }
+}
+
 export const PROVEEDORES: ProviderConfig[] = [
-  // IZQUIERDA — 10 Servidores Doblados (ES / LAT / Multi-Audio) verificados en vivo
+  // IZQUIERDA — Solo servidores REALES doblados al Español (Latino / Castellano)
   {
     id: 'embed69-es',
     nombre: 'Embed69 · LAT / ESP',
@@ -208,125 +240,16 @@ export const PROVEEDORES: ProviderConfig[] = [
     },
   },
   {
-    id: 'vidnest-es',
-    nombre: 'VidNest · Audio ES',
+    id: 'vimeus-es',
+    nombre: 'Vimeus · Latino Full HD',
     category: 'dub',
-    langTag: 'ES / LAT',
+    langTag: 'LATINO HD',
     getUrl: (tipo: MediaType, id: number, t = 1, e = 1) => {
-      const base = decodeEndpoint(EP.vidnest);
+      const base = decodeEndpoint(EP.vimeus);
       const raw =
         tipo === 'tv'
-          ? `${base}tv/${id}/${t}/${e}?lang=es`
-          : `${base}movie/${id}?lang=es`;
-      return sanitizeHttpUrl(raw);
-    },
-  },
-  {
-    id: 'vidlink-es',
-    nombre: 'VidLink · Multi-Audio',
-    category: 'dub',
-    langTag: 'MULTI ES',
-    getUrl: (tipo: MediaType, id: number, t = 1, e = 1) => {
-      const base = decodeEndpoint(EP.vidlink);
-      const raw =
-        tipo === 'tv'
-          ? `${base}tv/${id}/${t}/${e}?primaryColor=e11d48&autoplay=true`
-          : `${base}movie/${id}?primaryColor=e11d48&autoplay=true`;
-      return sanitizeHttpUrl(raw);
-    },
-  },
-  {
-    id: 'autoembed-es',
-    nombre: 'AutoEmbed · Multi-ES',
-    category: 'dub',
-    langTag: 'MULTI ES',
-    getUrl: (tipo: MediaType, id: number, t = 1, e = 1) => {
-      const base = decodeEndpoint(EP.autoembed);
-      const raw =
-        tipo === 'tv'
-          ? `${base}tv/tmdb/${id}-${t}-${e}`
-          : `${base}movie/tmdb/${id}`;
-      return sanitizeHttpUrl(raw);
-    },
-  },
-  {
-    id: 'xpass-es',
-    nombre: 'XPass · Multi-Server',
-    category: 'dub',
-    langTag: 'ES / MULTI',
-    getUrl: (tipo: MediaType, id: number, t = 1, e = 1) => {
-      const base = decodeEndpoint(EP.xpass);
-      const raw =
-        tipo === 'tv'
-          ? `${base}tv/${id}/${t}/${e}`
-          : `${base}movie/${id}`;
-      return sanitizeHttpUrl(raw);
-    },
-  },
-  {
-    id: 'vidfast-es',
-    nombre: 'VidFast · Auto Multi',
-    category: 'dub',
-    langTag: 'MULTI ES',
-    getUrl: (tipo: MediaType, id: number, t = 1, e = 1) => {
-      const base = decodeEndpoint(EP.vidfast);
-      const raw =
-        tipo === 'tv'
-          ? `${base}tv/${id}/${t}/${e}?autoPlay=true`
-          : `${base}movie/${id}?autoPlay=true`;
-      return sanitizeHttpUrl(raw);
-    },
-  },
-  {
-    id: 'apiplayer-es',
-    nombre: 'APIPlayer · HD Multi',
-    category: 'dub',
-    langTag: 'MULTI ES',
-    getUrl: (tipo: MediaType, id: number, t = 1, e = 1) => {
-      const base = decodeEndpoint(EP.apiplayer);
-      const raw =
-        tipo === 'tv'
-          ? `${base}tv/${id}/${t}/${e}`
-          : `${base}movie/${id}`;
-      return sanitizeHttpUrl(raw);
-    },
-  },
-  {
-    id: 'anyembed-es',
-    nombre: 'AnyEmbed · Respaldo',
-    category: 'dub',
-    langTag: 'MULTI',
-    getUrl: (tipo: MediaType, id: number, t = 1, e = 1) => {
-      const base = decodeEndpoint(EP.anyembed);
-      const raw =
-        tipo === 'tv'
-          ? `${base}tmdb-tv-${id}-${t}-${e}`
-          : `${base}tmdb-movie-${id}`;
-      return sanitizeHttpUrl(raw);
-    },
-  },
-  {
-    id: 'vidrock-es',
-    nombre: 'VidRock · HD Multi',
-    category: 'dub',
-    langTag: 'MULTI ES',
-    getUrl: (tipo: MediaType, id: number, t = 1, e = 1) => {
-      const base = decodeEndpoint(EP.vidrock);
-      const raw = tipo === 'tv' ? `${base}tv/${id}/${t}/${e}` : `${base}movie/${id}`;
-      return sanitizeHttpUrl(raw);
-    },
-  },
-  {
-    id: 'vidsrcsu-es',
-    nombre: 'VidSrc.SU · Multi',
-    category: 'dub',
-    langTag: 'MULTI',
-    getUrl: (tipo: MediaType, id: number, t = 1, e = 1) => {
-      const base = decodeEndpoint(EP.vidsrcsu);
-      const raw =
-        tipo === 'tv'
-          ? `${base}tv/${id}/${t}/${e}`
-          : `${base}movie/${id}`;
+          ? `${base}serie?tmdb=${id}&se=${t}&ep=${e}`
+          : `${base}movie?tmdb=${id}`;
       return sanitizeHttpUrl(raw);
     },
   },
@@ -384,10 +307,10 @@ export const PROVEEDORES: ProviderConfig[] = [
   },
 ];
 
-export const PROVEEDOR_DEFECTO = 'vidlink-es';
+export const PROVEEDOR_DEFECTO = 'embed69-es';
 
 export function getProviderById(providerId: string): ProviderConfig {
-  return PROVEEDORES.find((p) => p.id === providerId) || PROVEEDORES[1] || PROVEEDORES[0];
+  return PROVEEDORES.find((p) => p.id === providerId) || PROVEEDORES[0];
 }
 
 export function getProviderLocation(providerId: string): {

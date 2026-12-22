@@ -201,6 +201,15 @@ export interface Html5MirrorOption {
   lang: string;
 }
 
+export interface SpanishMirrorOption {
+  id: string;
+  label: string;
+  lang: 'LAT' | 'ESP';
+  server: string;
+  quality: string;
+  embedUrl: string;
+}
+
 export interface Html5PresetConfig {
   id:
     | 'html5-sub-es'

@@ -26,7 +26,25 @@ export interface Html5ExtractResult {
   mirrors: Html5Mirror[];
 }
 
+export interface SpanishMirrorEntry {
+  id: string;
+  label: string;
+  lang: 'LAT' | 'ESP';
+  server: string;
+  quality: string;
+  embedUrl: string;
+}
+
+export interface SpanishMirrorsResult {
+  mirrors: SpanishMirrorEntry[];
+  sourcesChecked: string[];
+}
+
 const MEMORY_CACHE = new Map<string, { expiresAt: number; payload: Html5ExtractResult }>();
+const SPANISH_MIRRORS_CACHE = new Map<
+  string,
+  { expiresAt: number; payload: SpanishMirrorsResult }
+>();
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const CACHE_MAX_ENTRIES = 200;
 
@@ -48,6 +66,8 @@ const HOST_BYTES = {
   anyembed: [33, 36, 35, 46, 22, 86, 92, 85, 224, 230, 246, 243, 240, 198, 206, 214, 151, 184, 190, 180, 250, 185, 142, 136, 148, 156, 208],
   vidsrcsu: [33, 36, 35, 46, 22, 86, 92, 85, 247, 225, 235, 229, 239, 199, 133, 193, 204, 239, 162, 163, 183, 185, 135, 197],
   xupalace: [33, 36, 35, 46, 22, 86, 92, 85, 249, 253, 255, 247, 241, 197, 200, 215, 151, 175, 181, 169, 250, 170, 138, 142, 148, 151, 208],
+  vimeus: [33, 36, 35, 46, 22, 86, 92, 85, 247, 225, 226, 243, 232, 215, 133, 220, 220, 180, 232, 171, 250],
+  embed69: [33, 36, 35, 46, 22, 86, 92, 85, 228, 229, 237, 243, 249, 146, 146, 156, 214, 178, 160, 225, 179, 243],
 } as const;
 
 function decodeHostBytes(bytes: readonly number[]): string {
@@ -529,13 +549,24 @@ async function probePageForDirectStreams(
     }));
   }
 
-  if (depth < 1 && extracted.iframes.length > 0) {
+  if (depth < 2 && extracted.iframes.length > 0) {
     const out: Array<{ streamUrl: string; referer: string }> = [];
     for (const nextIframe of extracted.iframes.slice(0, 2)) {
       const nested = await probePageForDirectStreams(nextIframe, `${finalBase.origin}/`, depth + 1);
       if (nested.length > 0) out.push(...nested);
     }
-    return out;
+    if (out.length > 0) return out;
+  }
+
+  // Handle single-hop JS location redirects used by VOE-style players
+  if (depth < 2) {
+    const redirectMatch = text.match(/window\.location\.href\s*=\s*['"](https?:\/\/[^'"]+)['"]/i);
+    if (redirectMatch && redirectMatch[1]) {
+      const safeNext = assertSafePublicHttpUrl(redirectMatch[1]);
+      if (safeNext && safeNext.toString() !== finalBase.toString()) {
+        return probePageForDirectStreams(safeNext.toString(), `${finalBase.origin}/`, depth + 1);
+      }
+    }
   }
   return [];
 }
@@ -608,27 +639,47 @@ async function extractFromVidprimeApi(
   }
 }
 
-async function extractAllFromEmbed69Aes(
+interface DecryptedEmbedEntry {
+  url: string;
+  lang: string;
+  serverName: string;
+  pageReferer: string;
+}
+
+function formatServerLabel(serverName: string): string {
+  const lower = serverName.toLowerCase();
+  if (lower.includes('vidhide')) return 'VidHide';
+  if (lower.includes('streamwish') || lower.includes('hlswish')) return 'StreamWish';
+  if (lower.includes('voe')) return 'VOE';
+  if (lower.includes('filemoon')) return 'FileMoon';
+  if (lower.includes('dood')) return 'Dood';
+  if (lower.includes('uqload')) return 'Uqload';
+  if (lower.includes('goodstream')) return 'GoodStream';
+  return lower ? lower.charAt(0).toUpperCase() + lower.slice(1) : 'Espejo';
+}
+
+async function decryptEmbed69Entries(
   tipo: 'movie' | 'tv',
   imdbId: string,
   season: number,
   episode: number,
-  preferredLanguages: string[]
-): Promise<ExtractedStreamHit[]> {
+  allowedLanguages: string[]
+): Promise<DecryptedEmbedEntry[]> {
   if (!/^tt\d{5,12}$/.test(imdbId)) return [];
   const epPad = String(episode).padStart(2, '0');
+  const embed69Base = decodeHostBytes(HOST_BYTES.embed69);
   const xupalaceBase = decodeHostBytes(HOST_BYTES.xupalace).replace(/\/+$/, '');
   const primaryPages = [
     tipo === 'tv'
-      ? `https://embed69.org/f/${imdbId}-${season}x${epPad}`
-      : `https://embed69.org/f/${imdbId}`,
+      ? `${embed69Base}${imdbId}-${season}x${epPad}`
+      : `${embed69Base}${imdbId}`,
     tipo === 'tv'
       ? `${xupalaceBase}/${imdbId}-${season}x${epPad}/`
       : `${xupalaceBase}/${imdbId}/`,
   ];
 
   let html = '';
-  let pageReferer = 'https://embed69.org/';
+  let pageReferer = `${new URL(embed69Base).origin}/`;
   for (const pageUrl of primaryPages) {
     const res = await fetchWithTimeout(pageUrl, 4000, {
       Referer: pageReferer,
@@ -638,7 +689,8 @@ async function extractAllFromEmbed69Aes(
       const candidateHtml = await res.text();
       if (candidateHtml.includes('dataLink') && candidateHtml.includes('LINK_CHALLENGE')) {
         html = candidateHtml;
-        pageReferer = assertSafePublicHttpUrl(res.url || pageUrl)?.origin + '/' || pageReferer;
+        const resolvedBase = assertSafePublicHttpUrl(res.url || pageUrl);
+        if (resolvedBase) pageReferer = `${resolvedBase.origin}/`;
         break;
       }
     }
@@ -670,29 +722,32 @@ async function extractAllFromEmbed69Aes(
       ['decrypt']
     );
 
-    // Order language groups by user mode priority (e.g. ['LAT', 'ESP'] or ['ESP', 'LAT'])
-    const orderedGroups = [...groups].sort((a, b) => {
-      const idxA = preferredLanguages.indexOf((a.video_language || '').toUpperCase());
-      const idxB = preferredLanguages.indexOf((b.video_language || '').toUpperCase());
-      const rankA = idxA === -1 ? 99 : idxA;
-      const rankB = idxB === -1 ? 99 : idxB;
-      return rankA - rankB;
-    });
+    const orderedGroups = [...groups]
+      .filter((g) => allowedLanguages.includes((g.video_language || '').toUpperCase()))
+      .sort((a, b) => {
+        const idxA = allowedLanguages.indexOf((a.video_language || '').toUpperCase());
+        const idxB = allowedLanguages.indexOf((b.video_language || '').toUpperCase());
+        return idxA - idxB;
+      });
+    if (orderedGroups.length === 0) return [];
 
-    const filteredGroups = orderedGroups.filter((g) =>
-      preferredLanguages.includes((g.video_language || '').toUpperCase())
-    );
-    if (filteredGroups.length === 0) return [];
-
-    const candidateUrls: Array<{ url: string; lang: string; serverName: string }> = [];
-    for (const grp of filteredGroups) {
+    const out: DecryptedEmbedEntry[] = [];
+    for (const grp of orderedGroups) {
       const embeds = [...(grp.sortedEmbeds || [])].sort((a, b) => {
         const s = (name = '') =>
-          name === 'vidhide' ? 4 : name === 'filemoon' ? 3 : name === 'streamwish' ? 2 : 1;
+          name === 'vidhide'
+            ? 5
+            : name === 'filemoon'
+              ? 4
+              : name === 'streamwish'
+                ? 3
+                : name === 'voe'
+                  ? 2
+                  : 1;
         return s(b.servername) - s(a.servername);
       });
       for (const srv of embeds) {
-        if (!srv.link || srv.servername === 'voe') continue;
+        if (!srv.link) continue;
         try {
           const raw = Uint8Array.from(atob(srv.link), (c) => c.charCodeAt(0));
           if (raw.length <= 16) continue;
@@ -703,10 +758,11 @@ async function extractAllFromEmbed69Aes(
           );
           const decodedUrl = new TextDecoder().decode(plainBuf).replace(/`/g, '').trim();
           if (assertSafePublicHttpUrl(decodedUrl)) {
-            candidateUrls.push({
+            out.push({
               url: decodedUrl,
-              lang: (grp.video_language || 'ES').toUpperCase(),
+              lang: (grp.video_language || 'LAT').toUpperCase(),
               serverName: (srv.servername || 'mirror').toLowerCase(),
+              pageReferer,
             });
           }
         } catch {
@@ -714,44 +770,179 @@ async function extractAllFromEmbed69Aes(
         }
       }
     }
-
-    // Probe decrypted embed mirrors in parallel (both LAT & ESP!) to gather all working HLS streams
-    const probedBatches = await Promise.all(
-      candidateUrls.slice(0, 6).map(async (c) => {
-        const streams = await probePageForDirectStreams(c.url, pageReferer, 0);
-        const langLabel =
-          c.lang === 'LAT' ? 'Latino' : c.lang === 'ESP' ? 'Castellano' : 'VOSE';
-        const hostLabel =
-          c.serverName === 'vidhide'
-            ? 'VidHide'
-            : c.serverName === 'streamwish'
-              ? 'StreamWish'
-              : c.serverName === 'filemoon'
-                ? 'FileMoon'
-                : 'Espejo';
-        return streams.map((hit, idx) => ({
-          ...hit,
-          lang: c.lang,
-          sourceName: `HTML5 · ${langLabel} (${hostLabel}${idx > 0 ? ` ${idx + 1}` : ''})`,
-          label: `${langLabel} · ${hostLabel}${idx > 0 ? ` #${idx + 1}` : ''}`,
-        }));
-      })
-    );
-
-    // Flatten and deduplicate by stream URL
-    const seen = new Set<string>();
-    const results: ExtractedStreamHit[] = [];
-    for (const batch of probedBatches) {
-      for (const hit of batch) {
-        if (!hit || seen.has(hit.streamUrl)) continue;
-        seen.add(hit.streamUrl);
-        results.push(hit);
-      }
-    }
-    return results;
+    return out;
   } catch {
     return [];
   }
+}
+
+async function fetchVimeusSpanishMirrors(
+  tipo: 'movie' | 'tv',
+  tmdbId: number,
+  season: number,
+  episode: number
+): Promise<SpanishMirrorEntry[]> {
+  const base = decodeHostBytes(HOST_BYTES.vimeus);
+  const pageUrl =
+    tipo === 'tv'
+      ? `${base}serie?tmdb=${tmdbId}&se=${season}&ep=${episode}`
+      : `${base}movie?tmdb=${tmdbId}`;
+  const res = await fetchWithTimeout(pageUrl, 4000, {
+    Accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
+  });
+  if (!res || !res.ok) return [];
+  try {
+    const html = await res.text();
+    const dataMatch = html.match(/<script[^>]*id=["']data["'][^>]*>([\s\S]*?)<\/script>/i);
+    if (!dataMatch) return [];
+    const parsed = JSON.parse(dataMatch[1]) as {
+      embeds?: Array<{
+        lang?: string;
+        quality?: string;
+        server?: string;
+        url?: string;
+      }>;
+    };
+    const list = Array.isArray(parsed.embeds) ? parsed.embeds : [];
+    const spanishOnly = list.filter((e) =>
+      /latino|castellano|espa[ñn]ol|dual/i.test(e.lang || '')
+    );
+    if (spanishOnly.length === 0) return [];
+
+    // Use the verified public vimeus.net player URL so playback loads cleanly inside iframe
+    const first = spanishOnly[0];
+    const isCastellano = /castellano|espa[ñn]a/i.test(first.lang || '');
+    const quality = (first.quality || 'Full HD').trim();
+    const serverLabel = (first.server || 'Vimeus').trim();
+    const langCode: 'LAT' | 'ESP' = isCastellano ? 'ESP' : 'LAT';
+    return [
+      {
+        id: `vimeus-${langCode.toLowerCase()}-0`,
+        label: `${isCastellano ? 'Castellano' : 'Latino'} · Vimeus (${serverLabel})`,
+        lang: langCode,
+        server: `Vimeus`,
+        quality,
+        embedUrl: pageUrl,
+      },
+    ];
+  } catch {
+    return [];
+  }
+}
+
+async function extractAllFromEmbed69Aes(
+  tipo: 'movie' | 'tv',
+  imdbId: string,
+  season: number,
+  episode: number,
+  preferredLanguages: string[]
+): Promise<ExtractedStreamHit[]> {
+  const candidateUrls = await decryptEmbed69Entries(
+    tipo,
+    imdbId,
+    season,
+    episode,
+    preferredLanguages
+  );
+  if (candidateUrls.length === 0) return [];
+
+  // Probe decrypted embed mirrors in parallel (LAT & ESP, including VidHide/StreamWish/VOE)
+  const probedBatches = await Promise.all(
+    candidateUrls.slice(0, 8).map(async (c) => {
+      const streams = await probePageForDirectStreams(c.url, c.pageReferer, 0);
+      const langLabel =
+        c.lang === 'LAT' ? 'Latino' : c.lang === 'ESP' ? 'Castellano' : 'VOSE';
+      const hostLabel = formatServerLabel(c.serverName);
+      return streams.map((hit, idx) => ({
+        ...hit,
+        lang: c.lang,
+        sourceName: `HTML5 · ${langLabel} (${hostLabel}${idx > 0 ? ` ${idx + 1}` : ''})`,
+        label: `${langLabel} · ${hostLabel}${idx > 0 ? ` #${idx + 1}` : ''}`,
+      }));
+    })
+  );
+
+  // Flatten and deduplicate by stream URL
+  const seen = new Set<string>();
+  const results: ExtractedStreamHit[] = [];
+  for (const batch of probedBatches) {
+    for (const hit of batch) {
+      if (!hit || seen.has(hit.streamUrl)) continue;
+      seen.add(hit.streamUrl);
+      results.push(hit);
+    }
+  }
+  return results;
+}
+
+async function handleSpanishMirrors(url: URL): Promise<Response> {
+  const tipoRaw = (url.searchParams.get('type') || 'movie').toLowerCase();
+  const tipo: 'movie' | 'tv' = tipoRaw === 'tv' ? 'tv' : 'movie';
+  const tmdbId = Number(url.searchParams.get('tmdb') || 0);
+  const season = Math.max(1, Math.min(200, Number(url.searchParams.get('s') || 1) || 1));
+  const episode = Math.max(1, Math.min(5000, Number(url.searchParams.get('e') || 1) || 1));
+  const imdbRaw = (url.searchParams.get('imdb') || '').trim();
+  const imdbId = /^tt\d{5,12}$/.test(imdbRaw) ? imdbRaw : '';
+
+  if (!Number.isFinite(tmdbId) || tmdbId <= 0 || tmdbId > 999_999_999) {
+    return jsonResponse({ error: 'Identificador TMDB inválido.' }, 400);
+  }
+
+  const cacheKey = `${tipo}:${tmdbId}:${imdbId}:${season}:${episode}`;
+  const cached = SPANISH_MIRRORS_CACHE.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return jsonResponse(cached.payload, 200);
+  }
+
+  // Only genuine Spanish-dubbed sources (strictly LAT and ESP — ZERO English/SUB entries)
+  const [vimeusMirrors, embed69Entries] = await Promise.all([
+    fetchVimeusSpanishMirrors(tipo, tmdbId, season, episode),
+    decryptEmbed69Entries(tipo, imdbId, season, episode, ['LAT', 'ESP']),
+  ]);
+
+  const seenUrls = new Set<string>();
+  const mirrors: SpanishMirrorEntry[] = [];
+  const pushMirror = (entry: SpanishMirrorEntry) => {
+    if (!assertSafePublicHttpUrl(entry.embedUrl) || seenUrls.has(entry.embedUrl)) return;
+    seenUrls.add(entry.embedUrl);
+    mirrors.push(entry);
+  };
+
+  vimeusMirrors.forEach(pushMirror);
+
+  const serverCounters = new Map<string, number>();
+  for (const e of embed69Entries) {
+    const langCode: 'LAT' | 'ESP' = e.lang === 'ESP' ? 'ESP' : 'LAT';
+    const langLabel = langCode === 'ESP' ? 'Castellano' : 'Latino';
+    const hostLabel = formatServerLabel(e.serverName);
+    const counterKey = `${langCode}:${hostLabel}`;
+    const n = (serverCounters.get(counterKey) || 0) + 1;
+    serverCounters.set(counterKey, n);
+    pushMirror({
+      id: `${langCode.toLowerCase()}-${hostLabel.toLowerCase()}-${n}`,
+      label: `${langLabel} · ${hostLabel}${n > 1 ? ` #${n}` : ''}`,
+      lang: langCode,
+      server: hostLabel,
+      quality: 'HD',
+      embedUrl: e.url,
+    });
+  }
+
+  const payload: SpanishMirrorsResult = {
+    mirrors: mirrors.slice(0, 12),
+    sourcesChecked: ['Embed69 (LAT/ESP)', 'Vimeus (Latino Full HD)'],
+  };
+
+  if (SPANISH_MIRRORS_CACHE.size >= CACHE_MAX_ENTRIES) {
+    const firstKey = SPANISH_MIRRORS_CACHE.keys().next().value;
+    if (firstKey) SPANISH_MIRRORS_CACHE.delete(firstKey);
+  }
+  SPANISH_MIRRORS_CACHE.set(cacheKey, {
+    expiresAt: Date.now() + (payload.mirrors.length > 0 ? CACHE_TTL_MS : 60_000),
+    payload,
+  });
+
+  return jsonResponse(payload, 200);
 }
 
 function buildSourceCandidates(
@@ -762,60 +953,20 @@ function buildSourceCandidates(
   mode: Html5Mode
 ): Array<{ label: string; lang: string; url: string; referer: string }> {
   const list: Array<{ label: string; lang: string; url: string; referer: string }> = [];
-  const vidnestBase = decodeHostBytes(HOST_BYTES.vidnest);
-  const vidrockBase = decodeHostBytes(HOST_BYTES.vidrock);
-  const vidlinkBase = decodeHostBytes(HOST_BYTES.vidlink);
-  const autoembedBase = decodeHostBytes(HOST_BYTES.autoembed);
-  const xpassBase = decodeHostBytes(HOST_BYTES.xpass);
-
-  if (mode === 'dub-es' || mode === 'dub-es-alt' || mode === 'dub-es-multi') {
-    list.push({
-      label: 'VidNest · ES',
-      lang: 'ES',
-      url:
-        tipo === 'tv'
-          ? `${vidnestBase}tv/${tmdbId}/${season}/${episode}?lang=es`
-          : `${vidnestBase}movie/${tmdbId}?lang=es`,
-      referer: vidnestBase,
-    });
-    list.push({
-      label: 'VidLink · Multi',
-      lang: 'MULTI',
-      url:
-        tipo === 'tv'
-          ? `${vidlinkBase}tv/${tmdbId}/${season}/${episode}`
-          : `${vidlinkBase}movie/${tmdbId}`,
-      referer: vidlinkBase,
-    });
-    list.push({
-      label: 'AutoEmbed · Multi',
-      lang: 'MULTI',
-      url:
-        tipo === 'tv'
-          ? `${autoembedBase}tv/tmdb/${tmdbId}-${season}-${episode}`
-          : `${autoembedBase}movie/tmdb/${tmdbId}`,
-      referer: autoembedBase,
-    });
-    list.push({
-      label: 'XPass · Multi',
-      lang: 'MULTI',
-      url:
-        tipo === 'tv'
-          ? `${xpassBase}tv/${tmdbId}/${season}/${episode}`
-          : `${xpassBase}movie/${tmdbId}`,
-      referer: xpassBase,
-    });
-  } else {
-    list.push({
-      label: 'VidRock · Alt',
-      lang: 'SUB',
-      url:
-        tipo === 'tv'
-          ? `${vidrockBase}tv/${tmdbId}/${season}/${episode}`
-          : `${vidrockBase}movie/${tmdbId}`,
-      referer: vidrockBase,
-    });
+  // Dubbed Spanish modes NEVER probe English/multi-language sites
+  if (isDubMode(mode)) {
+    return list;
   }
+  const vidrockBase = decodeHostBytes(HOST_BYTES.vidrock);
+  list.push({
+    label: 'VidRock · Alt',
+    lang: 'SUB',
+    url:
+      tipo === 'tv'
+        ? `${vidrockBase}tv/${tmdbId}/${season}/${episode}`
+        : `${vidrockBase}movie/${tmdbId}`,
+    referer: vidrockBase,
+  });
   return list;
 }
 
@@ -851,20 +1002,21 @@ async function handleHtml5Extract(url: URL, env: ExtractorEnv): Promise<Response
   }
 
   const origin = url.origin;
-  const cacheKey = `${origin}:v2:${tipo}:${tmdbId}:${imdbId}:${season}:${episode}:${mode}`;
+  const cacheKey = `${origin}:v3:${tipo}:${tmdbId}:${imdbId}:${season}:${episode}:${mode}`;
   const cached = MEMORY_CACHE.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return jsonResponse(cached.payload, 200);
   }
 
+  // Strictly real Spanish-dubbed fallback for all dub-es* modes (NEVER English!)
   const fallbackProviderId =
     mode === 'dub-es'
-      ? 'embed69-es'
-      : mode === 'dub-es-alt'
-        ? 'vidnest-es'
-        : mode === 'dub-es-multi'
-          ? 'autoembed-es'
-          : 'vidsrc-sh';
+      ? imdbId
+        ? 'embed69-es'
+        : 'vimeus-es'
+      : mode === 'dub-es-alt' || mode === 'dub-es-multi'
+        ? 'vimeus-es'
+        : 'vidsrc-sh';
 
   // Run subtitle resolution (ES/AR) in parallel with stream extraction
   const subtitlePromise =
@@ -931,52 +1083,29 @@ async function handleHtml5Extract(url: URL, env: ExtractorEnv): Promise<Response
       }
     }
 
-    // 2. Built-in verified multi-mirror extractors per mode
+    // 2. Built-in verified extractors per mode
     if (isDubMode(mode)) {
+      // Strictly Latino & Castellano mirrors from Embed69/Xupalace (zero English fallbacks)
       const langOrder =
         mode === 'dub-es-alt' ? ['ESP', 'LAT'] : ['LAT', 'ESP'];
-      const [embed69Hits, vidprimeHit] = await Promise.all([
-        extractAllFromEmbed69Aes(tipo, imdbId, season, episode, langOrder),
-        mode === 'dub-es-multi'
-          ? extractFromVidprimeApi(tipo, tmdbId, season, episode)
-          : Promise.resolve(null),
-      ]);
+      const embed69Hits = await extractAllFromEmbed69Aes(
+        tipo,
+        imdbId,
+        season,
+        episode,
+        langOrder
+      );
+      embed69Hits.forEach(pushUnique);
 
-      if (mode === 'dub-es-multi') {
-        pushUnique(vidprimeHit);
-        embed69Hits.forEach(pushUnique);
-      } else {
-        embed69Hits.forEach(pushUnique);
-        // For dub-es-alt, rotate so the second verified mirror takes priority when available
-        if (mode === 'dub-es-alt' && collected.length > 1) {
-          const hasEspFirst = collected[0].lang === 'ESP';
-          if (!hasEspFirst) {
-            const second = collected.splice(1, 1)[0];
-            collected.unshift(second);
-          }
+      if (mode === 'dub-es-alt' && collected.length > 1) {
+        const hasEspFirst = collected[0].lang === 'ESP';
+        if (!hasEspFirst) {
+          const second = collected.splice(1, 1)[0];
+          collected.unshift(second);
         }
-      }
-
-      // If no direct dubbed hits yet, try multi-audio backup + lightweight scrapers
-      if (collected.length === 0) {
-        const [fallbackVidprime, ...probes] = await Promise.all([
-          mode !== 'dub-es-multi'
-            ? extractFromVidprimeApi(tipo, tmdbId, season, episode)
-            : Promise.resolve(null),
-          ...buildSourceCandidates(tipo, tmdbId, season, episode, mode).map(async (c) => {
-            const hits = await probePageForDirectStreams(c.url, c.referer, 0);
-            return hits[0]
-              ? {
-                  ...hits[0],
-                  sourceName: `HTML5 · ${c.label}`,
-                  label: c.label,
-                  lang: c.lang,
-                }
-              : null;
-          }),
-        ]);
-        pushUnique(fallbackVidprime);
-        probes.forEach(pushUnique);
+      } else if (mode === 'dub-es-multi' && collected.length > 2) {
+        const third = collected.splice(2, 1)[0];
+        collected.unshift(third);
       }
     } else {
       const [vidprimeHit, subHits] = await Promise.all([
@@ -1266,6 +1395,10 @@ export async function handleApiRequest(
 
   if (url.pathname === '/api/html5') {
     return handleHtml5Extract(url, env);
+  }
+
+  if (url.pathname === '/api/spanish-mirrors') {
+    return handleSpanishMirrors(url);
   }
 
   if (url.pathname === '/api/subtitles') {

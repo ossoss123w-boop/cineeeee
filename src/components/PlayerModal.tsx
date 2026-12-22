@@ -32,6 +32,7 @@ import {
   getProviderLocation,
   resolveProviderUrl,
   resolveWorkerHtml5Source,
+  resolveWorkerSpanishMirrors,
 } from '../config/providers';
 import { resolveImdbId, tmdbFetch } from '../config/tmdb';
 import {
@@ -50,6 +51,7 @@ import type {
   MediaType,
   PlayerTarget,
   ServerGroup,
+  SpanishMirrorOption,
   UserProfile,
   WatchRoomDoc,
   WatchRoomMessage,
@@ -67,6 +69,7 @@ interface PlayerModalProps {
   language: string;
   defaultProvider: string;
   onClose: () => void;
+  onEpisodeUrlChange?: (season: number, episode: number) => void;
   onSaveHistory: (entry: {
     id: number;
     media_type: MediaType;
@@ -138,9 +141,8 @@ function isDubPreset(mode: string): boolean {
 }
 
 function getDefaultFallbackProviderId(mode: string, hasImdb: boolean): string {
-  if (mode === 'dub-es') return hasImdb ? 'embed69-es' : 'vidnest-es';
-  if (mode === 'dub-es-alt') return 'vidnest-es';
-  if (mode === 'dub-es-multi') return 'autoembed-es';
+  if (mode === 'dub-es') return hasImdb ? 'embed69-es' : 'vimeus-es';
+  if (mode === 'dub-es-alt' || mode === 'dub-es-multi') return 'vimeus-es';
   return 'vidsrc-sh';
 }
 
@@ -180,6 +182,7 @@ export function PlayerModal({
   language,
   defaultProvider,
   onClose,
+  onEpisodeUrlChange,
   onSaveHistory,
   onConvertToWatchRoom,
   onNotify,
@@ -224,6 +227,10 @@ export function PlayerModal({
   >({});
   const [availableMirrors, setAvailableMirrors] = useState<Html5MirrorOption[]>([]);
   const [activeMirrorId, setActiveMirrorId] = useState<string>('');
+  const [spanishMirrors, setSpanishMirrors] = useState<SpanishMirrorOption[]>([]);
+  const [loadingSpanishMirrors, setLoadingSpanishMirrors] = useState<boolean>(false);
+  const [activeSpanishMirrorUrl, setActiveSpanishMirrorUrl] = useState<string>('');
+  const [activeSpanishMirrorLabel, setActiveSpanishMirrorLabel] = useState<string>('');
   const [resolvedTrackSrc, setResolvedTrackSrc] = useState<string>('');
   const [resolvingWorkerPreset, setResolvingWorkerPreset] = useState<boolean>(false);
   const [showManualDirectForm, setShowManualDirectForm] = useState<boolean>(false);
@@ -322,6 +329,9 @@ export function PlayerModal({
     setPresetStreams({});
     setAvailableMirrors([]);
     setActiveMirrorId('');
+    setSpanishMirrors([]);
+    setActiveSpanishMirrorUrl('');
+    setActiveSpanishMirrorLabel('');
     failedMirrorUrlsRef.current.clear();
     autoExtractKeyRef.current = '';
 
@@ -409,25 +419,60 @@ export function PlayerModal({
     if (serverGroup === 'direct') return null;
     const prov = findProviderByGroupAndIdx(serverGroup, serverIdx);
     if (prov.requiresImdb && !imdbId && !imdbLoading) {
-      return getProviderById('vidnest-es');
+      return getProviderById('vimeus-es');
     }
     return prov;
   }, [serverGroup, serverIdx, imdbId, imdbLoading]);
 
   const activeIframeUrl = useMemo(() => {
-    if (serverGroup === 'direct' || !activeProvider || !tmdbId) return '';
+    if (serverGroup === 'direct') return '';
+    if (activeSpanishMirrorUrl) return sanitizeHttpUrl(activeSpanishMirrorUrl);
+    if (!activeProvider || !tmdbId) return '';
     if (activeProvider.requiresImdb && !imdbId) return '';
     const base = resolveProviderUrl(activeProvider, tipo, tmdbId, temporada, episodio, imdbId);
     if (embedSubLangOverride === 'ar' && activeProvider.id === 'vidsrc-sh') {
       return base.replace('ds_lang=es', 'ds_lang=ar');
     }
     return base;
-  }, [serverGroup, activeProvider, tmdbId, tipo, temporada, episodio, imdbId, embedSubLangOverride]);
+  }, [
+    serverGroup,
+    activeSpanishMirrorUrl,
+    activeProvider,
+    tmdbId,
+    tipo,
+    temporada,
+    episodio,
+    imdbId,
+    embedSubLangOverride,
+  ]);
 
   const activeServerLabel =
     serverGroup === 'direct'
       ? activeHtml5Preset.nombre
-      : activeProvider?.nombre || 'VidLink · Multi-Audio';
+      : activeSpanishMirrorLabel || activeProvider?.nombre || 'Embed69 · LAT / ESP';
+
+  // Load real verified LAT / ESP Embed mirrors for this exact title/episode
+  useEffect(() => {
+    if (!isOpen || !tmdbId) return;
+    let cancelled = false;
+    setLoadingSpanishMirrors(true);
+    resolveWorkerSpanishMirrors({
+      tipo,
+      tmdbId,
+      season: temporada,
+      episode: episodio,
+      imdbId,
+    })
+      .then((list) => {
+        if (!cancelled) setSpanishMirrors(list);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingSpanishMirrors(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, tmdbId, tipo, temporada, episodio, imdbId]);
 
   // Convert external .srt or pass through .vtt to browser-ready subtitle track
   useEffect(() => {
@@ -1235,7 +1280,7 @@ export function PlayerModal({
           const requestedLoc = getProviderLocation(requestedId);
           const resolvedProv =
             requestedLoc.provider.requiresImdb && !imdbId
-              ? getProviderById('vidnest-es')
+              ? getProviderById('vimeus-es')
               : requestedLoc.provider;
           const loc = getProviderLocation(resolvedProv.id);
 
@@ -1422,6 +1467,8 @@ export function PlayerModal({
 
     setAvailableMirrors([]);
     setActiveMirrorId('');
+    setActiveSpanishMirrorUrl('');
+    setActiveSpanishMirrorLabel('');
     setActiveDirectUrl('');
     autoExtractKeyRef.current = `${tmdbId}_${tipo}_${temporada}_${episodio}_${preset.serverIdx}_${imdbId}_${roomId || 'solo'}`;
     await extractHtml5Preset(preset.serverIdx, { allowFallback: true });
@@ -1436,6 +1483,8 @@ export function PlayerModal({
       : '';
     setServerGroup('direct');
     setActiveMirrorId(mirror.id);
+    setActiveSpanishMirrorUrl('');
+    setActiveSpanishMirrorLabel('');
     setActiveDirectUrl(nextUrl);
     setDirectUrlInput(nextUrl);
     if (nextSub) {
@@ -1471,6 +1520,8 @@ export function PlayerModal({
     const nextUrl = resolveProviderUrl(loc.provider, tipo, tmdbId, temporada, episodio, imdbId);
     setAutoFallbackNotice('');
     setEmbedSubLangOverride('');
+    setActiveSpanishMirrorUrl('');
+    setActiveSpanishMirrorLabel('');
     setActiveDirectUrl('');
     setServerGroup(loc.serverGroup);
     setServerIdx(loc.serverIdx);
@@ -1482,6 +1533,30 @@ export function PlayerModal({
       serverIdx: loc.serverIdx,
       serverLabel: loc.provider.nombre,
       serverUrl: nextUrl,
+      subtitleUrl: '',
+    });
+  };
+
+  const handleSelectSpanishMirror = (mirror: SpanishMirrorOption) => {
+    const clean = sanitizeHttpUrl(mirror.embedUrl);
+    if (!clean) return;
+    extractReqSeqRef.current += 1;
+    setResolvingWorkerPreset(false);
+    setAutoFallbackNotice('');
+    setEmbedSubLangOverride('');
+    setActiveDirectUrl('');
+    setServerGroup('dub');
+    setServerIdx(0);
+    setActiveSpanishMirrorUrl(clean);
+    setActiveSpanishMirrorLabel(mirror.label);
+    broadcastRoomUpdate({
+      isPlaying,
+      positionSeconds: displayClockSec,
+      durationSeconds,
+      serverGroup: 'dub',
+      serverIdx: 0,
+      serverLabel: mirror.label,
+      serverUrl: clean,
       subtitleUrl: '',
     });
   };
@@ -1547,12 +1622,24 @@ export function PlayerModal({
 
   const handleCopyRoomLink = async () => {
     if (!roomId) return;
-    const link = `${window.location.origin}${window.location.pathname}#watch/${roomId}`;
+    const link = `${window.location.origin}/watch/${roomId}`;
     try {
       await navigator.clipboard.writeText(link);
       onNotify('Enlace de sala Watch2Together copiado.', 'success');
     } catch {
-      onNotify(`Comparte este código de sala: #watch/${roomId}`, 'default');
+      onNotify(`Comparte este enlace: /watch/${roomId}`, 'default');
+    }
+  };
+
+  const handleCopyMediaLink = async () => {
+    if (!tmdbId) return;
+    const path = tipo === 'tv' ? `/tv/${tmdbId}/${temporada}/${episodio}` : `/movie/${tmdbId}`;
+    const link = `${window.location.origin}${path}`;
+    try {
+      await navigator.clipboard.writeText(link);
+      onNotify('Enlace exacto copiado. Quien lo abra verá este título en español.', 'success');
+    } catch {
+      onNotify(`Enlace: ${path}`, 'default');
     }
   };
 
@@ -1673,31 +1760,42 @@ export function PlayerModal({
             </span>
           )}
           {!roomId ? (
-            <button
-              type="button"
-              onClick={() =>
-                onConvertToWatchRoom({
-                  tipo,
-                  id: tmdbId,
-                  titulo,
-                  imdbId,
-                  posterPath: target?.itemMeta?.poster_path || '',
-                  season: temporada,
-                  episode: episodio,
-                  serverGroup,
-                  serverIdx,
-                  serverLabel: activeServerLabel,
-                  serverUrl: serverGroup === 'direct' ? activeDirectUrl : activeIframeUrl,
-                  subtitleUrl: serverGroup === 'direct' ? activeSubtitleUrl : '',
-                  positionSeconds: displayClockSec,
-                  durationSeconds,
-                })
-              }
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#e50914] hover:bg-red-600 text-white text-xs font-semibold transition-colors whitespace-nowrap"
-            >
-              <Tv className="w-3.5 h-3.5" />
-              <span>Ver juntos (máx. 10)</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={handleCopyMediaLink}
+                title="Copiar enlace exacto de esta película o episodio"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-xs font-semibold transition-colors whitespace-nowrap"
+              >
+                <Link2 className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Copiar enlace</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onConvertToWatchRoom({
+                    tipo,
+                    id: tmdbId,
+                    titulo,
+                    imdbId,
+                    posterPath: target?.itemMeta?.poster_path || '',
+                    season: temporada,
+                    episode: episodio,
+                    serverGroup,
+                    serverIdx,
+                    serverLabel: activeServerLabel,
+                    serverUrl: serverGroup === 'direct' ? activeDirectUrl : activeIframeUrl,
+                    subtitleUrl: serverGroup === 'direct' ? activeSubtitleUrl : '',
+                    positionSeconds: displayClockSec,
+                    durationSeconds,
+                  })
+                }
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#e50914] hover:bg-red-600 text-white text-xs font-semibold transition-colors whitespace-nowrap"
+              >
+                <Tv className="w-3.5 h-3.5" />
+                <span>Ver juntos (máx. 10)</span>
+              </button>
+            </>
           ) : (
             <button
               type="button"
@@ -2219,18 +2317,21 @@ export function PlayerModal({
 
             {/* Alternative Embed Servers */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <div className="rounded-xl border border-emerald-500/25 bg-[#121622]/90 p-3 space-y-2">
-                <div className="flex items-center justify-between text-xs">
+              <div className="rounded-xl border border-emerald-500/30 bg-[#121622]/90 p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-semibold text-emerald-300">
-                    Servidores Embed Doblados (ES / LAT / Multi · {dubProviders.length})
+                    Servidores Doblados al Español (Latino / Castellano)
                   </span>
-                  <span className="text-[11px] text-emerald-400/80">
-                    Latino · Castellano · Multi
+                  <span className="text-[11px] text-emerald-400/90">
+                    Solo español real verificado
                   </span>
                 </div>
                 <div className="flex flex-wrap gap-2">
                   {dubProviders.map((prov) => {
-                    const active = serverGroup !== 'direct' && activeProvider?.id === prov.id;
+                    const active =
+                      serverGroup !== 'direct' &&
+                      !activeSpanishMirrorUrl &&
+                      activeProvider?.id === prov.id;
                     return (
                       <button
                         key={prov.id}
@@ -2247,6 +2348,56 @@ export function PlayerModal({
                       </button>
                     );
                   })}
+                </div>
+
+                {/* Live verified LAT / ESP mirrors decrypted from Embed69 + Vimeus */}
+                <div className="pt-1 border-t border-white/10 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="font-medium text-zinc-300">
+                      {loadingSpanishMirrors
+                        ? 'Verificando espejos reales en español...'
+                        : spanishMirrors.length > 0
+                          ? `Espejos directos LAT / ESP (${spanishMirrors.length})`
+                          : 'No se encontraron espejos extra para este título todavía.'}
+                    </span>
+                    {loadingSpanishMirrors && (
+                      <Loader2 className="w-3.5 h-3.5 text-emerald-300 animate-spin" />
+                    )}
+                  </div>
+                  {spanishMirrors.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {spanishMirrors.map((mirror) => {
+                        const active =
+                          serverGroup !== 'direct' &&
+                          activeSpanishMirrorUrl === mirror.embedUrl;
+                        return (
+                          <button
+                            key={mirror.id}
+                            type="button"
+                            onClick={() => handleSelectSpanishMirror(mirror)}
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
+                              active
+                                ? 'bg-emerald-500 border-emerald-300 text-black'
+                                : 'bg-[#161c2c] hover:bg-[#212a40] border-emerald-500/25 text-zinc-100'
+                            }`}
+                          >
+                            <span>{mirror.label}</span>
+                            <span
+                              className={`text-[9px] font-mono-nums px-1 py-0.5 rounded ${
+                                active
+                                  ? 'bg-black/20 text-black'
+                                  : mirror.lang === 'ESP'
+                                    ? 'bg-amber-500/20 text-amber-200'
+                                    : 'bg-emerald-500/20 text-emerald-200'
+                              }`}
+                            >
+                              {mirror.lang}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -2292,6 +2443,10 @@ export function PlayerModal({
                       type="button"
                       onClick={() => {
                         setEpisodio(epNum);
+                        setSpanishMirrors([]);
+                        setActiveSpanishMirrorUrl('');
+                        setActiveSpanishMirrorLabel('');
+                        onEpisodeUrlChange?.(temporada, epNum);
                         if (serverGroup === 'direct') {
                           setPresetStreams({});
                           setAvailableMirrors([]);

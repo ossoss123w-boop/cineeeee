@@ -16,6 +16,7 @@ test('index.html has CSP, no-referrer, and contains zero plaintext video provide
   assert.ok(html.includes('Content-Security-Policy'));
   assert.ok(html.includes('name="referrer" content="no-referrer"'));
   assert.equal(html.includes('embed69.org'), false);
+  assert.equal(html.includes('vimeus.net'), false);
   assert.equal(html.includes('vidlink.pro'), false);
   assert.equal(html.includes('vidnest.fun'), false);
   assert.equal(html.includes('vidrock.net'), false);
@@ -38,24 +39,21 @@ test('sanitizeHttpUrl strictly allows http/https and blocks javascript: and data
   assert.equal(sanitizeHttpUrl('   '), '');
 });
 
-test('all 14 runtime-decoded providers split 10 dubbed / 4 subbed and generate expected URLs', () => {
+test('dubbed providers contain strictly verified Spanish sources (Embed69 + Vimeus) and 4 VO/SUB providers', () => {
   const dub = PROVEEDORES.filter((p) => p.category === 'dub');
   const sub = PROVEEDORES.filter((p) => p.category === 'sub');
-  assert.equal(dub.length, 10);
+  assert.equal(dub.length, 2);
   assert.equal(sub.length, 4);
+
+  assert.deepEqual(
+    dub.map((p) => p.id),
+    ['embed69-es', 'vimeus-es']
+  );
 
   const movieUrls = PROVEEDORES.map((p) => resolveProviderUrl(p, 'movie', 550, 1, 1, 'tt0137523'));
   assert.deepEqual(movieUrls, [
     'https://embed69.org/f/tt0137523',
-    'https://vidnest.fun/movie/550?lang=es',
-    'https://vidlink.pro/movie/550?primaryColor=e11d48&autoplay=true',
-    'https://autoembed.me/movie/tmdb/550',
-    'https://play.xpass.top/e/movie/550',
-    'https://vidfast.vc/movie/550?autoPlay=true',
-    'https://apiplayer.ru/embed/movie/550',
-    'https://anyembed.xyz/embed/tmdb-movie-550',
-    'https://vidrock.net/movie/550',
-    'https://vidsrc.su/embed/movie/550',
+    'https://vimeus.net/e/movie?tmdb=550',
     'https://vidsrc.sh/embed/movie?tmdb=550&ds_lang=es',
     'https://vidprime.top/movie/550',
     'https://www.viduki.net/1/movie/550',
@@ -63,16 +61,12 @@ test('all 14 runtime-decoded providers split 10 dubbed / 4 subbed and generate e
   ]);
 
   assert.equal(
-    resolveProviderUrl(PROVEEDORES[0], 'tv', 1396, 2, 5, 'tt0903747'),
+    resolveProviderUrl(dub[0], 'tv', 1396, 2, 5, 'tt0903747'),
     'https://embed69.org/f/tt0903747-2x05'
   );
   assert.equal(
-    resolveProviderUrl(dub[3], 'tv', 1396, 2, 5, 'tt0903747'),
-    'https://autoembed.me/tv/tmdb/1396-2-5'
-  );
-  assert.equal(
-    resolveProviderUrl(dub[7], 'tv', 1396, 2, 5, 'tt0903747'),
-    'https://anyembed.xyz/embed/tmdb-tv-1396-2-5'
+    resolveProviderUrl(dub[1], 'tv', 1396, 2, 5, 'tt0903747'),
+    'https://vimeus.net/e/serie?tmdb=1396&se=2&ep=5'
   );
 });
 

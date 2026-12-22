@@ -15,6 +15,7 @@ import { WatchLobbyModal } from './components/WatchLobbyModal';
 import {
   HTML5_PRESETS,
   PROVEEDOR_DEFECTO,
+  getProviderById,
 } from './config/providers';
 import { getDefaultTmdbKey, getMediaType, getTitle, resolveImdbId, tmdbFetch } from './config/tmdb';
 import {
@@ -50,7 +51,7 @@ import { generateRoomCode, translateFirebaseError } from './utils/security';
 const LOCAL_STORAGE_KEYS = {
   API_KEY: '7movies_tmdb_key_v1',
   TMDB_LANG: '7movies_tmdb_lang_v1',
-  PROVIDER: '7movies_provider_v2',
+  PROVIDER: '7movies_provider_v3',
   CLEAN_MODE: '7movies_clean_mode_v1',
   FAVORITES: 'bymonta_favorites_v1',
   MY_LIST: '7movies_mylist_v1',
@@ -68,8 +69,60 @@ function readLocalArray<T>(key: string): T[] {
   }
 }
 
-function parseHashRoute(): { view: ViewName; roomId: string | null } {
+interface ParsedAppRoute {
+  view: ViewName;
+  roomId: string | null;
+  mediaType?: MediaType;
+  tmdbId?: number;
+  season?: number;
+  episode?: number;
+}
+
+function clampPositiveInt(raw: string | undefined, max: number, fallback = 1): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 1) return fallback;
+  return Math.min(max, Math.floor(n));
+}
+
+function parseAppRoute(): ParsedAppRoute {
   if (typeof window === 'undefined') return { view: 'home', roomId: null };
+
+  const path = window.location.pathname.replace(/\/+$/, '') || '/';
+  const movieMatch = path.match(/^\/movie\/(\d+)$/i);
+  if (movieMatch) {
+    const id = Number(movieMatch[1]);
+    if (Number.isFinite(id) && id > 0 && id <= 999_999_999) {
+      return { view: 'home', roomId: null, mediaType: 'movie', tmdbId: id };
+    }
+  }
+  const tvMatch = path.match(/^\/tv\/(\d+)(?:\/(\d+)(?:\/(\d+))?)?$/i);
+  if (tvMatch) {
+    const id = Number(tvMatch[1]);
+    if (Number.isFinite(id) && id > 0 && id <= 999_999_999) {
+      return {
+        view: 'home',
+        roomId: null,
+        mediaType: 'tv',
+        tmdbId: id,
+        season: clampPositiveInt(tvMatch[2], 200, 1),
+        episode: clampPositiveInt(tvMatch[3], 5000, 1),
+      };
+    }
+  }
+  const watchPathMatch = path.match(/^\/watch\/([a-zA-Z0-9_-]{3,40})$/);
+  if (watchPathMatch) {
+    return { view: 'watch', roomId: watchPathMatch[1] };
+  }
+
+  const lowerPath = path.toLowerCase();
+  if (lowerPath === '/amigos' || lowerPath === '/perfil') return { view: 'amigos', roomId: null };
+  if (lowerPath === '/movies' || lowerPath === '/peliculas') return { view: 'movies', roomId: null };
+  if (lowerPath === '/tv' || lowerPath === '/series') return { view: 'tv', roomId: null };
+  if (lowerPath === '/anime') return { view: 'anime', roomId: null };
+  if (lowerPath === '/discover' || lowerPath === '/explorar') return { view: 'discover', roomId: null };
+  if (lowerPath === '/mylist' || lowerPath === '/milista') return { view: 'mylist', roomId: null };
+
+  // Legacy hash route compatibility (#watch/{roomId}, #movies, etc.)
   const hash = window.location.hash.replace(/^#/, '').trim().toLowerCase();
   if (hash === 'amigos' || hash === 'perfil') return { view: 'amigos', roomId: null };
   if (hash === 'movies' || hash === 'peliculas') return { view: 'movies', roomId: null };
@@ -77,17 +130,46 @@ function parseHashRoute(): { view: ViewName; roomId: string | null } {
   if (hash === 'anime') return { view: 'anime', roomId: null };
   if (hash === 'discover' || hash === 'explorar') return { view: 'discover', roomId: null };
   if (hash === 'mylist' || hash === 'milista') return { view: 'mylist', roomId: null };
-  const watchMatch = window.location.hash.match(/^#watch\/([a-zA-Z0-9_-]+)/);
-  if (watchMatch) return { view: 'watch', roomId: watchMatch[1] };
+  const watchHashMatch = window.location.hash.match(/^#watch\/([a-zA-Z0-9_-]{3,40})/);
+  if (watchHashMatch) return { view: 'watch', roomId: watchHashMatch[1] };
   return { view: 'home', roomId: null };
 }
 
+function buildViewPath(view: ViewName): string {
+  return view === 'home' || view === 'watch' ? '/' : `/${view}`;
+}
+
+function buildMediaPath(
+  mediaType: MediaType,
+  tmdbId: number,
+  season = 1,
+  episode = 1
+): string {
+  return mediaType === 'tv'
+    ? `/tv/${tmdbId}/${season}/${episode}`
+    : `/movie/${tmdbId}`;
+}
+
+function pushAppUrl(path: string, replace = false): void {
+  if (typeof window === 'undefined') return;
+  const current = `${window.location.pathname}${window.location.hash}`;
+  if (current === path) return;
+  if (replace) {
+    window.history.replaceState({}, '', path);
+  } else {
+    window.history.pushState({}, '', path);
+  }
+}
+
 export default function App() {
-  const initialRoute = useMemo(() => parseHashRoute(), []);
+  const initialRoute = useMemo(() => parseAppRoute(), []);
 
   // Navigation & Modals
   const [activeView, setActiveView] = useState<ViewName>(
     initialRoute.view === 'watch' ? 'home' : initialRoute.view
+  );
+  const [routeMediaLoading, setRouteMediaLoading] = useState<boolean>(
+    Boolean(initialRoute.mediaType && initialRoute.tmdbId)
   );
   const [libraryTab, setLibraryTab] = useState<LibraryTab>('mylist');
   const [searchOpen, setSearchOpen] = useState(false);
@@ -101,9 +183,10 @@ export default function App() {
   const [tmdbLang] = useState<string>(
     () => localStorage.getItem(LOCAL_STORAGE_KEYS.TMDB_LANG) || 'es-ES'
   );
-  const [defaultProvider] = useState<string>(
-    () => localStorage.getItem(LOCAL_STORAGE_KEYS.PROVIDER) || PROVEEDOR_DEFECTO
-  );
+  const [defaultProvider] = useState<string>(() => {
+    const stored = localStorage.getItem(LOCAL_STORAGE_KEYS.PROVIDER) || PROVEEDOR_DEFECTO;
+    return getProviderById(stored).category === 'dub' ? getProviderById(stored).id : PROVEEDOR_DEFECTO;
+  });
   const [cleanMode, setCleanMode] = useState<boolean>(
     () => localStorage.getItem(LOCAL_STORAGE_KEYS.CLEAN_MODE) !== 'false'
   );
@@ -164,24 +247,104 @@ export default function App() {
     testFirestoreConnection();
   }, []);
 
-  // Hash navigation listener (#amigos, #perfil, #watch/{roomId})
+  // Open exact /movie/:id or /tv/:id/:season/:episode directly in Spanish
+  const openMediaFromRoute = useCallback(
+    async (
+      mediaType: MediaType,
+      tmdbId: number,
+      season = 1,
+      episode = 1
+    ) => {
+      setRouteMediaLoading(true);
+      try {
+        const endpoint = mediaType === 'tv' ? `/tv/${tmdbId}` : `/movie/${tmdbId}`;
+        const [detail, resolvedImdb, seasonData] = await Promise.all([
+          tmdbFetch<MediaItem>(endpoint, {}, apiKey, tmdbLang),
+          resolveImdbId(mediaType, tmdbId, apiKey, tmdbLang),
+          mediaType === 'tv'
+            ? tmdbFetch<{ episodes?: EpisodeSummary[] }>(
+                `/tv/${tmdbId}/season/${season}`,
+                {},
+                apiKey,
+                tmdbLang
+              ).catch(() => ({ episodes: [] }))
+            : Promise.resolve({ episodes: [] as EpisodeSummary[] }),
+        ]);
+
+        const fallbackSpanishServer = resolvedImdb ? PROVEEDOR_DEFECTO : 'vimeus-es';
+        setDetailTarget(null);
+        setActiveWatchRoomId(null);
+        setPlayerTarget({
+          tipo: mediaType,
+          id: tmdbId,
+          titulo: getTitle(detail) || (mediaType === 'tv' ? `Serie #${tmdbId}` : `Película #${tmdbId}`),
+          temporada: season,
+          episodio: episode,
+          imdbId: resolvedImdb || detail.external_ids?.imdb_id || '',
+          episodes: Array.isArray(seasonData.episodes) ? seasonData.episodes : [],
+          itemMeta: { ...detail, media_type: mediaType },
+          resumeSeconds: 0,
+          preferredServerId: fallbackSpanishServer,
+        });
+      } catch {
+        notify('No se pudo encontrar esa película o serie en el catálogo.', 'warning');
+        pushAppUrl('/', true);
+      } finally {
+        setRouteMediaLoading(false);
+      }
+    },
+    [apiKey, tmdbLang, notify]
+  );
+
+  // Restore exact movie/episode on page reload or shared link open
+  const initialDeepLinkHandledRef = useRef(false);
   useEffect(() => {
-    const onHashChange = () => {
-      const parsed = parseHashRoute();
+    if (initialDeepLinkHandledRef.current) return;
+    initialDeepLinkHandledRef.current = true;
+    if (initialRoute.mediaType && initialRoute.tmdbId) {
+      void openMediaFromRoute(
+        initialRoute.mediaType,
+        initialRoute.tmdbId,
+        initialRoute.season || 1,
+        initialRoute.episode || 1
+      );
+    }
+  }, [initialRoute, openMediaFromRoute]);
+
+  // Browser back/forward + legacy hashchange navigation listener
+  useEffect(() => {
+    const syncFromLocation = () => {
+      const parsed = parseAppRoute();
       if (parsed.roomId) {
+        setPlayerTarget(null);
         setActiveWatchRoomId(parsed.roomId);
-      } else if (parsed.view !== 'watch') {
-        setActiveView(parsed.view);
+      } else if (parsed.mediaType && parsed.tmdbId) {
+        void openMediaFromRoute(
+          parsed.mediaType,
+          parsed.tmdbId,
+          parsed.season || 1,
+          parsed.episode || 1
+        );
+      } else {
+        setPlayerTarget(null);
+        setActiveWatchRoomId(null);
+        if (parsed.view !== 'watch') {
+          setActiveView(parsed.view);
+        }
       }
     };
-    window.addEventListener('hashchange', onHashChange);
-    return () => window.removeEventListener('hashchange', onHashChange);
-  }, []);
+    window.addEventListener('popstate', syncFromLocation);
+    window.addEventListener('hashchange', syncFromLocation);
+    return () => {
+      window.removeEventListener('popstate', syncFromLocation);
+      window.removeEventListener('hashchange', syncFromLocation);
+    };
+  }, [openMediaFromRoute]);
 
   const navigateTo = useCallback((view: ViewName) => {
     setActiveView(view);
     if (view !== 'watch') {
-      window.location.hash = view === 'home' ? '' : `#${view}`;
+      pushAppUrl(buildViewPath(view));
     }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
@@ -332,6 +495,7 @@ export default function App() {
         if (playerTarget || activeWatchRoomId) {
           setPlayerTarget(null);
           setActiveWatchRoomId(null);
+          pushAppUrl(buildViewPath(activeView));
         } else if (authOpen) setAuthOpen(false);
         else if (detailTarget) setDetailTarget(null);
         else if (searchOpen) setSearchOpen(false);
@@ -345,7 +509,7 @@ export default function App() {
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [playerTarget, activeWatchRoomId, authOpen, detailTarget, searchOpen, watchLobbyOpen]);
+  }, [playerTarget, activeWatchRoomId, activeView, authOpen, detailTarget, searchOpen, watchLobbyOpen]);
 
   // Collection helpers
   const isFavorite = useCallback(
@@ -550,6 +714,10 @@ export default function App() {
 
     setDetailTarget(null);
     setActiveWatchRoomId(null);
+    const chosenProvId =
+      hist?.serverId && (hist.serverId.startsWith('html5-') || getProviderById(hist.serverId).category === 'dub')
+        ? hist.serverId
+        : defaultProvider;
     setPlayerTarget({
       tipo: mediaType,
       id: item.id,
@@ -560,8 +728,9 @@ export default function App() {
       episodes: !isHist && opts && 'episodes' in opts ? opts.episodes : [],
       itemMeta: item,
       resumeSeconds: resumeSec,
-      preferredServerId: hist?.serverId || defaultProvider,
+      preferredServerId: chosenProvId,
     });
+    pushAppUrl(buildMediaPath(mediaType, item.id, season, episode));
   };
 
   // Start a Watch2Together room from a movie/series or active player
@@ -621,7 +790,7 @@ export default function App() {
       setDetailTarget(null);
       setPlayerTarget(null);
       setActiveWatchRoomId(roomId);
-      window.location.hash = `#watch/${roomId}`;
+      pushAppUrl(`/watch/${roomId}`);
       notify(`Sala Watch2Together creada: ${roomId}`, 'success');
       return {
         roomId,
@@ -684,7 +853,7 @@ export default function App() {
       });
       setPlayerTarget(null);
       setActiveWatchRoomId(roomId);
-      window.location.hash = `#watch/${roomId}`;
+      pushAppUrl(`/watch/${roomId}`);
       notify(`Sala sincronizada lista (${roomId}). ¡Copia y comparte el enlace!`, 'success');
     } catch (err) {
       notify(translateFirebaseError(err), 'warning');
@@ -694,7 +863,7 @@ export default function App() {
   const handleJoinWatchRoom = (roomId: string) => {
     if (!user) {
       setActiveWatchRoomId(roomId);
-      window.location.hash = `#watch/${roomId}`;
+      pushAppUrl(`/watch/${roomId}`);
       setAuthOpen(true);
       notify('Inicia sesión para unirte a la sala Watch2Together.', 'warning');
       return;
@@ -705,7 +874,7 @@ export default function App() {
     }
     setPlayerTarget(null);
     setActiveWatchRoomId(roomId);
-    window.location.hash = `#watch/${roomId}`;
+    pushAppUrl(`/watch/${roomId}`);
   };
 
   const pendingIncomingCount = useMemo(
@@ -900,6 +1069,15 @@ export default function App() {
           onToggleWatchlist={(item, type) => toggleCollection('watchlist', item, type)}
         />
 
+        {routeMediaLoading && (
+          <div className="fixed inset-0 z-[70] bg-[#090a0f]/95 backdrop-blur-md flex flex-col items-center justify-center gap-3 text-center px-6">
+            <div className="w-9 h-9 rounded-full border-2 border-[#e50914] border-t-transparent animate-spin" />
+            <p className="text-sm font-semibold text-white">
+              Abriendo título directamente en español...
+            </p>
+          </div>
+        )}
+
         {(playerTarget || (activeWatchRoomId && user?.emailVerified)) && (
           <PlayerModal
             target={playerTarget}
@@ -912,8 +1090,11 @@ export default function App() {
             onClose={() => {
               setPlayerTarget(null);
               setActiveWatchRoomId(null);
-              if (window.location.hash.startsWith('#watch/')) {
-                window.location.hash = activeView === 'home' ? '' : `#${activeView}`;
+              pushAppUrl(buildViewPath(activeView));
+            }}
+            onEpisodeUrlChange={(season, episode) => {
+              if (playerTarget?.tipo === 'tv' && !activeWatchRoomId) {
+                pushAppUrl(buildMediaPath('tv', playerTarget.id, season, episode), true);
               }
             }}
             onSaveHistory={handleSaveHistory}
