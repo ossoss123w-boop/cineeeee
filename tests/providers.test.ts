@@ -8,6 +8,7 @@ import {
   convertSrtTextToVtt,
   extractMediaLinksFromText,
   rewriteM3u8Manifest,
+  unpackDeanEdwards,
 } from '../worker/extractor.ts';
 
 test('index.html has CSP, no-referrer, and contains zero plaintext video provider domains or TMDB keys', () => {
@@ -19,6 +20,12 @@ test('index.html has CSP, no-referrer, and contains zero plaintext video provide
   assert.equal(html.includes('vidnest.fun'), false);
   assert.equal(html.includes('vidrock.net'), false);
   assert.equal(html.includes('vidsrc.sh'), false);
+  assert.equal(html.includes('autoembed.me'), false);
+  assert.equal(html.includes('play.xpass.top'), false);
+  assert.equal(html.includes('vidfast.vc'), false);
+  assert.equal(html.includes('apiplayer.ru'), false);
+  assert.equal(html.includes('anyembed.xyz'), false);
+  assert.equal(html.includes('vidsrc.su'), false);
   assert.equal(html.includes('7dc55c684f2f3e488da4df1b07069c98'), false);
 });
 
@@ -31,18 +38,24 @@ test('sanitizeHttpUrl strictly allows http/https and blocks javascript: and data
   assert.equal(sanitizeHttpUrl('   '), '');
 });
 
-test('all 8 runtime-decoded providers split 4 dubbed / 4 subbed and generate expected URLs', () => {
+test('all 14 runtime-decoded providers split 10 dubbed / 4 subbed and generate expected URLs', () => {
   const dub = PROVEEDORES.filter((p) => p.category === 'dub');
   const sub = PROVEEDORES.filter((p) => p.category === 'sub');
-  assert.equal(dub.length, 4);
+  assert.equal(dub.length, 10);
   assert.equal(sub.length, 4);
 
   const movieUrls = PROVEEDORES.map((p) => resolveProviderUrl(p, 'movie', 550, 1, 1, 'tt0137523'));
   assert.deepEqual(movieUrls, [
     'https://embed69.org/f/tt0137523',
-    'https://vidlink.pro/movie/550?primaryColor=e11d48&autoplay=true',
     'https://vidnest.fun/movie/550?lang=es',
+    'https://vidlink.pro/movie/550?primaryColor=e11d48&autoplay=true',
+    'https://autoembed.me/movie/tmdb/550',
+    'https://play.xpass.top/e/movie/550',
+    'https://vidfast.vc/movie/550?autoPlay=true',
+    'https://apiplayer.ru/embed/movie/550',
+    'https://anyembed.xyz/embed/tmdb-movie-550',
     'https://vidrock.net/movie/550',
+    'https://vidsrc.su/embed/movie/550',
     'https://vidsrc.sh/embed/movie?tmdb=550&ds_lang=es',
     'https://vidprime.top/movie/550',
     'https://www.viduki.net/1/movie/550',
@@ -53,10 +66,18 @@ test('all 8 runtime-decoded providers split 4 dubbed / 4 subbed and generate exp
     resolveProviderUrl(PROVEEDORES[0], 'tv', 1396, 2, 5, 'tt0903747'),
     'https://embed69.org/f/tt0903747-2x05'
   );
+  assert.equal(
+    resolveProviderUrl(dub[3], 'tv', 1396, 2, 5, 'tt0903747'),
+    'https://autoembed.me/tv/tmdb/1396-2-5'
+  );
+  assert.equal(
+    resolveProviderUrl(dub[7], 'tv', 1396, 2, 5, 'tt0903747'),
+    'https://anyembed.xyz/embed/tmdb-tv-1396-2-5'
+  );
 });
 
-test('HTML5 Watch2Together presets expose Sub ES, Sub AR, and Dub ES', () => {
-  assert.equal(HTML5_PRESETS.length, 3);
+test('HTML5 Watch2Together presets expose Sub ES, Sub AR, and 3 Spanish-dubbed mirrors', () => {
+  assert.equal(HTML5_PRESETS.length, 5);
   assert.equal(getHtml5PresetByIdx(0).modeKey, 'sub-es');
   assert.equal(getHtml5PresetByIdx(0).trackLang, 'es');
   assert.equal(getHtml5PresetByIdx(0).subtitleEnabled, true);
@@ -65,6 +86,10 @@ test('HTML5 Watch2Together presets expose Sub ES, Sub AR, and Dub ES', () => {
   assert.equal(getHtml5PresetByIdx(1).subtitleEnabled, true);
   assert.equal(getHtml5PresetByIdx(2).modeKey, 'dub-es');
   assert.equal(getHtml5PresetByIdx(2).subtitleEnabled, false);
+  assert.equal(getHtml5PresetByIdx(3).modeKey, 'dub-es-alt');
+  assert.equal(getHtml5PresetByIdx(3).subtitleEnabled, false);
+  assert.equal(getHtml5PresetByIdx(4).modeKey, 'dub-es-multi');
+  assert.equal(getHtml5PresetByIdx(4).subtitleEnabled, false);
 });
 
 test('worker extractor blocks loopback/private SSRF targets and rewrites HLS + SRT cleanly', () => {
@@ -100,6 +125,10 @@ test('worker extractor blocks loopback/private SSRF targets and rewrites HLS + S
     new URL('https://player.example.com/e/1')
   );
   assert.deepEqual(extracted.streams, ['https://edge.cdn.example/video/master.m3u8?t=1']);
+
+  const packedSample =
+    "eval(function(p,a,c,k,e,d){while(c--)if(k[c])p=p.replace(new RegExp('\\\\b'+c+'\\\\b','g'),k[c]);return p}('0 1=\"2://3.4/5/6.7\";',8,8,'var|src|https|cdn|test|hls|master|m3u8'.split('|'),0,{}))";
+  assert.equal(unpackDeanEdwards(packedSample), 'var src="https://cdn.test/hls/master.m3u8";');
 });
 
 test('sortedPairId and username validation behave deterministically', () => {

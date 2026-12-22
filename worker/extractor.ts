@@ -1,9 +1,18 @@
-export type Html5Mode = 'sub-es' | 'sub-ar' | 'dub-es';
+export type Html5Mode = 'sub-es' | 'sub-ar' | 'dub-es' | 'dub-es-alt' | 'dub-es-multi';
 
 export interface ExtractorEnv {
   EXTRACTOR_UPSTREAM_URL?: string;
   WYZIE_API_KEY?: string;
   SUBDL_API_KEY?: string;
+}
+
+export interface Html5Mirror {
+  id: string;
+  label: string;
+  videoUrl: string;
+  subtitleUrl: string;
+  sourceName: string;
+  lang: string;
 }
 
 export interface Html5ExtractResult {
@@ -14,6 +23,7 @@ export interface Html5ExtractResult {
   qualityLabel: string;
   sourceName: string;
   fallbackProviderId: string;
+  mirrors: Html5Mirror[];
 }
 
 const MEMORY_CACHE = new Map<string, { expiresAt: number; payload: Html5ExtractResult }>();
@@ -31,6 +41,13 @@ const HOST_BYTES = {
   vidrock: [33, 36, 35, 46, 22, 86, 92, 85, 247, 225, 235, 228, 242, 199, 192, 156, 215, 165, 179, 225],
   vidsrc: [33, 36, 35, 46, 22, 86, 92, 85, 247, 225, 235, 229, 239, 199, 133, 193, 209, 239, 162, 163, 183, 185, 135, 197],
   vidprime: [33, 36, 35, 46, 22, 86, 92, 85, 247, 225, 235, 230, 239, 205, 198, 215, 151, 180, 168, 190, 250],
+  autoembed: [33, 36, 35, 46, 22, 86, 92, 85, 224, 253, 251, 249, 248, 201, 201, 215, 221, 238, 170, 171, 250],
+  xpass: [33, 36, 35, 46, 22, 86, 92, 85, 241, 228, 238, 239, 179, 220, 219, 211, 202, 179, 233, 186, 186, 172, 204, 143, 222],
+  vidfast: [33, 36, 35, 46, 22, 86, 92, 85, 247, 225, 235, 240, 252, 215, 223, 156, 207, 163, 232],
+  apiplayer: [33, 36, 35, 46, 22, 86, 92, 85, 224, 248, 230, 230, 241, 197, 210, 215, 203, 238, 181, 187, 250, 185, 142, 136, 148, 156, 208],
+  anyembed: [33, 36, 35, 46, 22, 86, 92, 85, 224, 230, 246, 243, 240, 198, 206, 214, 151, 184, 190, 180, 250, 185, 142, 136, 148, 156, 208],
+  vidsrcsu: [33, 36, 35, 46, 22, 86, 92, 85, 247, 225, 235, 229, 239, 199, 133, 193, 204, 239, 162, 163, 183, 185, 135, 197],
+  xupalace: [33, 36, 35, 46, 22, 86, 92, 85, 249, 253, 255, 247, 241, 197, 200, 215, 151, 175, 181, 169, 250, 170, 138, 142, 148, 151, 208],
 } as const;
 
 function decodeHostBytes(bytes: readonly number[]): string {
@@ -164,6 +181,33 @@ export function rewriteM3u8Manifest(
     .join('\n');
 }
 
+export function unpackDeanEdwards(htmlOrScript: string): string {
+  const m = htmlOrScript.match(
+    /eval\(function\(p,a,c,k,e,d\)\{[\s\S]*?return p\}\('([\s\S]*?)',(\d+),(\d+),'([\s\S]*?)'\.split\('\|'\)/
+  );
+  if (!m) return '';
+  const [, payload, aStr, cStr, kStr] = m;
+  const radix = Number(aStr);
+  let count = Number(cStr);
+  if (!Number.isFinite(radix) || radix < 2 || radix > 62 || !Number.isFinite(count) || count > 20000) {
+    return '';
+  }
+  const tokens = kStr.split('|');
+  const encodeBase = (num: number): string => {
+    const prefix = num < radix ? '' : encodeBase(Math.floor(num / radix));
+    const rem = num % radix;
+    const ch = rem > 35 ? String.fromCharCode(rem + 29) : rem.toString(36);
+    return prefix + ch;
+  };
+  const dict: Record<string, string> = Object.create(null);
+  while (count > 0) {
+    count -= 1;
+    const key = encodeBase(count);
+    dict[key] = tokens[count] || key;
+  }
+  return payload.replace(/\b\w+\b/g, (word) => dict[word] || word);
+}
+
 function normalizeCandidateUrl(raw: string, base: URL): string {
   const unescaped = raw
     .replace(/\\u002F/gi, '/')
@@ -187,6 +231,9 @@ export function extractMediaLinksFromText(
   const seenStreams = new Set<string>();
   const seenIframes = new Set<string>();
 
+  const unpacked = unpackDeanEdwards(body);
+  const combined = unpacked ? `${unpacked}\n${body}` : body;
+
   const pushStream = (candidate: string) => {
     const normalized = normalizeCandidateUrl(candidate, baseUrl);
     if (!normalized || seenStreams.has(normalized)) return;
@@ -195,22 +242,24 @@ export function extractMediaLinksFromText(
     streams.push(normalized);
   };
 
-  // Match .m3u8 and .mp4 URLs in scripts, JSON, or HTML attributes
-  const mediaRegex = /https?:\\?\/\\?\/[^"'\s<>`]+?\.(?:m3u8|mp4)(?:\?[^"'\s<>`]*)?/gi;
+  // Match .m3u8, master.txt playlists, and .mp4 URLs in scripts, JSON, or HTML attributes
+  const mediaRegex =
+    /https?:\\?\/\\?\/[^"'\s<>`]+?(?:\.(?:m3u8|mp4)|master\.txt)(?:\?[^"'\s<>`]*)?/gi;
   let match: RegExpExecArray | null;
-  while ((match = mediaRegex.exec(body)) !== null) {
+  while ((match = mediaRegex.exec(combined)) !== null) {
     pushStream(match[0]);
   }
 
   // Match JSON file/url keys with relative or absolute paths
-  const jsonSourceRegex = /"(?:file|url|src|hls|stream|source)"\s*:\s*"([^"\\]+?\.(?:m3u8|mp4)[^"]*)"/gi;
-  while ((match = jsonSourceRegex.exec(body)) !== null) {
+  const jsonSourceRegex =
+    /"(?:file|url|src|hls\d*|stream|source)"\s*:\s*"([^"\\]+?(?:\.(?:m3u8|mp4)|master\.txt)[^"]*)"/gi;
+  while ((match = jsonSourceRegex.exec(combined)) !== null) {
     pushStream(match[1]);
   }
 
   // Decode Base64 chunks that occasionally hide m3u8 URLs
   const b64Regex = /atob\(\s*['"]([A-Za-z0-9+/=]{24,600})['"]\s*\)/g;
-  while ((match = b64Regex.exec(body)) !== null) {
+  while ((match = b64Regex.exec(combined)) !== null) {
     try {
       const decoded = atob(match[1]);
       const innerMatches = decoded.match(/https?:\/\/[^"'\s<>]+\.(?:m3u8|mp4)[^"'\s<>]*/gi);
@@ -222,7 +271,7 @@ export function extractMediaLinksFromText(
 
   // Match 1-hop nested iframe/data-src player URLs
   const iframeRegex = /<iframe[^>]+(?:src|data-src)=["']([^"']+)["']/gi;
-  while ((match = iframeRegex.exec(body)) !== null) {
+  while ((match = iframeRegex.exec(combined)) !== null) {
     const normalized = normalizeCandidateUrl(match[1], baseUrl);
     if (
       normalized &&
@@ -235,11 +284,12 @@ export function extractMediaLinksFromText(
     }
   }
 
-  // Rank master playlists above single segment/low-res files
+  // Prefer .m3u8 master playlists over .txt or .mp4
   streams.sort((a, b) => {
     const score = (u: string) =>
-      (u.includes('master.m3u8') ? 4 : 0) +
-      (u.includes('.m3u8') ? 2 : 0) +
+      (u.includes('master.m3u8') ? 6 : 0) +
+      (u.includes('.m3u8') ? 4 : 0) +
+      (u.includes('master.txt') ? 2 : 0) +
       (u.includes('1080') || u.includes('2160') || u.includes('4k') ? 2 : 0);
     return score(b) - score(a);
   });
@@ -284,51 +334,136 @@ async function resolveAutoSubtitleUrl(
   lang: 'es' | 'ar',
   env: ExtractorEnv
 ): Promise<string> {
-  const lookupId = /^tt\d{5,12}$/.test(imdbId) ? imdbId : String(tmdbId);
+  const hasImdb = /^tt\d{5,12}$/.test(imdbId);
+  const targetLang3 = lang === 'ar' ? 'ara' : 'spa';
 
-  // 1. Wyzie Subs search (passes optional server WYZIE_API_KEY if configured)
-  const wyzieUrl = new URL('https://sub.wyzie.io/search');
-  wyzieUrl.searchParams.set('id', lookupId);
-  wyzieUrl.searchParams.set('language', lang);
-  if (tipo === 'tv') {
-    wyzieUrl.searchParams.set('season', String(season));
-    wyzieUrl.searchParams.set('episode', String(episode));
-  }
-  if (env.WYZIE_API_KEY) {
-    wyzieUrl.searchParams.set('key', env.WYZIE_API_KEY);
-  }
-
-  const wyzieRes = await fetchWithTimeout(wyzieUrl.toString(), 2800, {
-    Accept: 'application/json',
-  });
-  if (wyzieRes && wyzieRes.ok) {
-    try {
-      const list = (await wyzieRes.json()) as Array<{
-        url?: string;
-        format?: string;
-        isHearingImpaired?: boolean;
-      }>;
-      if (Array.isArray(list) && list.length > 0) {
-        const sorted = [...list].sort((a, b) => {
-          const aScore = (a.format === 'vtt' ? 2 : 0) + (a.isHearingImpaired ? 0 : 1);
-          const bScore = (b.format === 'vtt' ? 2 : 0) + (b.isHearingImpaired ? 0 : 1);
-          return bScore - aScore;
+  // 1. Keyless Stremio OpenSubtitles v3 addon JSON (UTF-8 ready, fastest & highest reliability)
+  if (hasImdb) {
+    const stremioType = tipo === 'tv' ? 'series' : 'movie';
+    const stremioId = tipo === 'tv' ? `${imdbId}:${season}:${episode}` : imdbId;
+    const stremUrl = `https://opensubtitles-v3.strem.io/subtitles/${stremioType}/${stremioId}.json`;
+    const stremRes = await fetchWithTimeout(stremUrl, 3200, { Accept: 'application/json' });
+    if (stremRes && stremRes.ok) {
+      try {
+        const data = (await stremRes.json()) as {
+          subtitles?: Array<{
+            url?: string;
+            lang?: string;
+            releaseFormat?: string;
+            movieReleaseName?: string;
+            subtitleFileName?: string;
+          }>;
+        };
+        const list = Array.isArray(data.subtitles) ? data.subtitles : [];
+        const langMatches = list.filter((s) => {
+          const code = (s.lang || '').toLowerCase();
+          return lang === 'ar'
+            ? code === 'ara' || code === 'ar'
+            : code === 'spa' || code === 'es' || code === 'spl';
         });
-        const chosen = sorted.find((s) => assertSafePublicHttpUrl(s.url || ''));
-        if (chosen?.url) {
-          return `${origin}/api/subtitles?url=${encodeURIComponent(chosen.url)}`;
+        if (langMatches.length > 0) {
+          langMatches.sort((a, b) => {
+            const score = (item: typeof a) => {
+              const rel = `${item.releaseFormat || ''} ${item.movieReleaseName || ''} ${item.subtitleFileName || ''}`.toLowerCase();
+              let s = 0;
+              if (rel.includes('bluray') || rel.includes('web') || rel.includes('1080') || rel.includes('720')) s += 4;
+              if (rel.includes('cam') || rel.includes('telesync') || rel.includes('hdcam') || /\bts\b/.test(rel)) s -= 5;
+              return s;
+            };
+            return score(b) - score(a);
+          });
+          const picked = langMatches.find((s) => assertSafePublicHttpUrl(s.url || ''));
+          if (picked?.url) {
+            return `${origin}/api/subtitles?url=${encodeURIComponent(picked.url)}`;
+          }
         }
+      } catch {
+        // Continue to next keyless subtitle provider
       }
-    } catch {
-      // Continue to optional backup subtitle provider
+    }
+
+    // 2. Keyless OpenSubtitles REST API fallback (gunzips & converts CP1256/CP1252 automatically)
+    const numericImdb = imdbId.replace(/^tt/, '');
+    const restUrl =
+      tipo === 'tv'
+        ? `https://rest.opensubtitles.org/search/episode-${episode}/imdbid-${numericImdb}/season-${season}/sublanguageid-${targetLang3}`
+        : `https://rest.opensubtitles.org/search/imdbid-${numericImdb}/sublanguageid-${targetLang3}`;
+    const restRes = await fetchWithTimeout(restUrl, 3200, {
+      'X-User-Agent': 'VLSub 0.10.2',
+      Accept: 'application/json',
+    });
+    if (restRes && restRes.ok) {
+      try {
+        const rows = (await restRes.json()) as Array<{
+          SubDownloadLink?: string;
+          SubEncoding?: string;
+          SubBad?: string;
+          MovieReleaseName?: string;
+          SubFormat?: string;
+        }>;
+        if (Array.isArray(rows) && rows.length > 0) {
+          const candidates = rows.filter(
+            (r) =>
+              r.SubBad !== '1' &&
+              (!r.SubFormat || r.SubFormat.toLowerCase() === 'srt' || r.SubFormat.toLowerCase() === 'vtt') &&
+              assertSafePublicHttpUrl(r.SubDownloadLink || '')
+          );
+          const picked = candidates[0] || rows.find((r) => assertSafePublicHttpUrl(r.SubDownloadLink || ''));
+          if (picked?.SubDownloadLink) {
+            const enc = (picked.SubEncoding || (lang === 'ar' ? 'CP1256' : 'CP1252')).trim();
+            return `${origin}/api/subtitles?url=${encodeURIComponent(
+              picked.SubDownloadLink
+            )}&enc=${encodeURIComponent(enc)}`;
+          }
+        }
+      } catch {
+        // Continue to optional keyed subtitle providers
+      }
     }
   }
 
-  // 2. Optional SubDL API if SUBDL_API_KEY env var is configured
+  // 3. Optional Wyzie Subs search (when WYZIE_API_KEY is configured)
+  if (env.WYZIE_API_KEY) {
+    const wyzieUrl = new URL('https://sub.wyzie.io/search');
+    wyzieUrl.searchParams.set('id', hasImdb ? imdbId : String(tmdbId));
+    wyzieUrl.searchParams.set('language', lang);
+    wyzieUrl.searchParams.set('key', env.WYZIE_API_KEY);
+    if (tipo === 'tv') {
+      wyzieUrl.searchParams.set('season', String(season));
+      wyzieUrl.searchParams.set('episode', String(episode));
+    }
+    const wyzieRes = await fetchWithTimeout(wyzieUrl.toString(), 2800, {
+      Accept: 'application/json',
+    });
+    if (wyzieRes && wyzieRes.ok) {
+      try {
+        const list = (await wyzieRes.json()) as Array<{
+          url?: string;
+          format?: string;
+          isHearingImpaired?: boolean;
+        }>;
+        if (Array.isArray(list) && list.length > 0) {
+          const sorted = [...list].sort((a, b) => {
+            const aScore = (a.format === 'vtt' ? 2 : 0) + (a.isHearingImpaired ? 0 : 1);
+            const bScore = (b.format === 'vtt' ? 2 : 0) + (b.isHearingImpaired ? 0 : 1);
+            return bScore - aScore;
+          });
+          const chosen = sorted.find((s) => assertSafePublicHttpUrl(s.url || ''));
+          if (chosen?.url) {
+            return `${origin}/api/subtitles?url=${encodeURIComponent(chosen.url)}`;
+          }
+        }
+      } catch {
+        // Continue to optional SubDL
+      }
+    }
+  }
+
+  // 4. Optional SubDL API if SUBDL_API_KEY env var is configured
   if (env.SUBDL_API_KEY) {
     const subdlUrl = new URL('https://api.subdl.com/api/v1/subtitles');
     subdlUrl.searchParams.set('api_key', env.SUBDL_API_KEY);
-    if (/^tt\d{5,12}$/.test(imdbId)) subdlUrl.searchParams.set('imdb_id', imdbId);
+    if (hasImdb) subdlUrl.searchParams.set('imdb_id', imdbId);
     else subdlUrl.searchParams.set('tmdb_id', String(tmdbId));
     subdlUrl.searchParams.set('type', tipo);
     subdlUrl.searchParams.set('languages', lang.toUpperCase());
@@ -363,41 +498,260 @@ async function resolveAutoSubtitleUrl(
   return '';
 }
 
-async function probePageForDirectStream(
+async function probePageForDirectStreams(
   pageUrl: string,
   refererOrigin: string,
   depth = 0
-): Promise<{ streamUrl: string; referer: string } | null> {
-  const res = await fetchWithTimeout(pageUrl, 2400, {
+): Promise<Array<{ streamUrl: string; referer: string }>> {
+  const res = await fetchWithTimeout(pageUrl, 3200, {
     Referer: refererOrigin,
     Origin: refererOrigin.replace(/\/+$/, ''),
     Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
   });
-  if (!res || !res.ok) return null;
+  if (!res || !res.ok) return [];
 
   const finalBase = assertSafePublicHttpUrl(res.url || pageUrl);
-  if (!finalBase) return null;
+  if (!finalBase) return [];
 
   const contentType = (res.headers.get('content-type') || '').toLowerCase();
   if (contentType.includes('mpegurl') || contentType.includes('video/')) {
-    return { streamUrl: finalBase.toString(), referer: `${finalBase.origin}/` };
+    return [{ streamUrl: finalBase.toString(), referer: `${finalBase.origin}/` }];
   }
 
   const text = await res.text();
-  if (!text || text.length > 1_500_000) return null;
+  if (!text || text.length > 1_500_000) return [];
 
   const extracted = extractMediaLinksFromText(text, finalBase);
   if (extracted.streams.length > 0) {
-    return { streamUrl: extracted.streams[0], referer: `${finalBase.origin}/` };
+    return extracted.streams.slice(0, 3).map((streamUrl) => ({
+      streamUrl,
+      referer: `${finalBase.origin}/`,
+    }));
   }
 
   if (depth < 1 && extracted.iframes.length > 0) {
+    const out: Array<{ streamUrl: string; referer: string }> = [];
     for (const nextIframe of extracted.iframes.slice(0, 2)) {
-      const nested = await probePageForDirectStream(nextIframe, `${finalBase.origin}/`, depth + 1);
-      if (nested) return nested;
+      const nested = await probePageForDirectStreams(nextIframe, `${finalBase.origin}/`, depth + 1);
+      if (nested.length > 0) out.push(...nested);
+    }
+    return out;
+  }
+  return [];
+}
+
+interface ExtractedStreamHit {
+  streamUrl: string;
+  referer: string;
+  sourceName: string;
+  label: string;
+  lang: string;
+  subFromUpstream?: string;
+}
+
+const VIDORA_PLAYER_KEY = 'f3b72e73c80c9a996574379798703796a1936efa3516a7105cb0e43048b46b5a';
+
+async function extractFromVidprimeApi(
+  tipo: 'movie' | 'tv',
+  tmdbId: number,
+  season: number,
+  episode: number
+): Promise<ExtractedStreamHit | null> {
+  const base = decodeHostBytes(HOST_BYTES.vidprime).replace(/\/+$/, '');
+  const apiUrl =
+    tipo === 'tv'
+      ? `${base}/api/vidora/v1/tv/${tmdbId}/${season}/${episode}?source=h5kq`
+      : `${base}/api/vidora/v1/movie/${tmdbId}?source=h5kq`;
+
+  const res = await fetchWithTimeout(apiUrl, 4500, {
+    Referer: `${base}/`,
+    Accept: 'application/json',
+    'x-player-key': VIDORA_PLAYER_KEY,
+  });
+  if (!res || !res.ok) return null;
+
+  try {
+    const json = (await res.json()) as {
+      result?: boolean;
+      sources?: Array<{
+        url?: string;
+        tracks?: Array<{ file?: string; label?: string }>;
+      }>;
+    };
+    const streamUrl = json?.sources?.[0]?.url || '';
+    if (!json?.result || !assertSafePublicHttpUrl(streamUrl)) return null;
+
+    // Quick verification that manifest is live (#EXTM3U)
+    const verifyRes = await fetchWithTimeout(streamUrl, 3200, { Referer: `${base}/` });
+    if (!verifyRes || !verifyRes.ok) return null;
+    const head = await verifyRes.text();
+    if (!head.includes('#EXTM3U')) return null;
+
+    const tracks = json.sources?.[0]?.tracks || [];
+    const esTrack = tracks.find(
+      (t) =>
+        t.file &&
+        assertSafePublicHttpUrl(t.file) &&
+        /span|esp|es\b/i.test(t.label || '')
+    );
+
+    return {
+      streamUrl,
+      referer: `${base}/`,
+      sourceName: 'HTML5 · Máx. Calidad',
+      label: 'HD Multi · VidPrime',
+      lang: 'MULTI',
+      subFromUpstream: esTrack?.file || '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function extractAllFromEmbed69Aes(
+  tipo: 'movie' | 'tv',
+  imdbId: string,
+  season: number,
+  episode: number,
+  preferredLanguages: string[]
+): Promise<ExtractedStreamHit[]> {
+  if (!/^tt\d{5,12}$/.test(imdbId)) return [];
+  const epPad = String(episode).padStart(2, '0');
+  const xupalaceBase = decodeHostBytes(HOST_BYTES.xupalace).replace(/\/+$/, '');
+  const primaryPages = [
+    tipo === 'tv'
+      ? `https://embed69.org/f/${imdbId}-${season}x${epPad}`
+      : `https://embed69.org/f/${imdbId}`,
+    tipo === 'tv'
+      ? `${xupalaceBase}/${imdbId}-${season}x${epPad}/`
+      : `${xupalaceBase}/${imdbId}/`,
+  ];
+
+  let html = '';
+  let pageReferer = 'https://embed69.org/';
+  for (const pageUrl of primaryPages) {
+    const res = await fetchWithTimeout(pageUrl, 4000, {
+      Referer: pageReferer,
+      Accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
+    });
+    if (res && res.ok) {
+      const candidateHtml = await res.text();
+      if (candidateHtml.includes('dataLink') && candidateHtml.includes('LINK_CHALLENGE')) {
+        html = candidateHtml;
+        pageReferer = assertSafePublicHttpUrl(res.url || pageUrl)?.origin + '/' || pageReferer;
+        break;
+      }
     }
   }
-  return null;
+  if (!html) return [];
+
+  const dataMatch = html.match(/let\s+dataLink\s*=\s*(\[[\s\S]*?\]);/);
+  const chMatch = html.match(/LINK_CHALLENGE\s*=\s*['"]([a-f0-9]+)['"]/i);
+  const saltMatch = html.match(/LINK_SALT\s*=\s*['"]([a-f0-9]+)['"]/i);
+  if (!dataMatch || !chMatch || !saltMatch) return [];
+
+  try {
+    const groups = JSON.parse(dataMatch[1]) as Array<{
+      video_language?: string;
+      sortedEmbeds?: Array<{ servername?: string; link?: string }>;
+    }>;
+    if (!Array.isArray(groups) || groups.length === 0) return [];
+
+    // Derive AES-256-CBC key via Web Crypto SHA-256
+    const digest = await crypto.subtle.digest(
+      'SHA-256',
+      new TextEncoder().encode(chMatch[1] + saltMatch[1])
+    );
+    const aesKey = await crypto.subtle.importKey(
+      'raw',
+      new Uint8Array(digest).slice(0, 32),
+      { name: 'AES-CBC' },
+      false,
+      ['decrypt']
+    );
+
+    // Order language groups by user mode priority (e.g. ['LAT', 'ESP'] or ['ESP', 'LAT'])
+    const orderedGroups = [...groups].sort((a, b) => {
+      const idxA = preferredLanguages.indexOf((a.video_language || '').toUpperCase());
+      const idxB = preferredLanguages.indexOf((b.video_language || '').toUpperCase());
+      const rankA = idxA === -1 ? 99 : idxA;
+      const rankB = idxB === -1 ? 99 : idxB;
+      return rankA - rankB;
+    });
+
+    const filteredGroups = orderedGroups.filter((g) =>
+      preferredLanguages.includes((g.video_language || '').toUpperCase())
+    );
+    if (filteredGroups.length === 0) return [];
+
+    const candidateUrls: Array<{ url: string; lang: string; serverName: string }> = [];
+    for (const grp of filteredGroups) {
+      const embeds = [...(grp.sortedEmbeds || [])].sort((a, b) => {
+        const s = (name = '') =>
+          name === 'vidhide' ? 4 : name === 'filemoon' ? 3 : name === 'streamwish' ? 2 : 1;
+        return s(b.servername) - s(a.servername);
+      });
+      for (const srv of embeds) {
+        if (!srv.link || srv.servername === 'voe') continue;
+        try {
+          const raw = Uint8Array.from(atob(srv.link), (c) => c.charCodeAt(0));
+          if (raw.length <= 16) continue;
+          const plainBuf = await crypto.subtle.decrypt(
+            { name: 'AES-CBC', iv: raw.slice(0, 16) },
+            aesKey,
+            raw.slice(16)
+          );
+          const decodedUrl = new TextDecoder().decode(plainBuf).replace(/`/g, '').trim();
+          if (assertSafePublicHttpUrl(decodedUrl)) {
+            candidateUrls.push({
+              url: decodedUrl,
+              lang: (grp.video_language || 'ES').toUpperCase(),
+              serverName: (srv.servername || 'mirror').toLowerCase(),
+            });
+          }
+        } catch {
+          // Ignore single encrypted entry failure
+        }
+      }
+    }
+
+    // Probe decrypted embed mirrors in parallel (both LAT & ESP!) to gather all working HLS streams
+    const probedBatches = await Promise.all(
+      candidateUrls.slice(0, 6).map(async (c) => {
+        const streams = await probePageForDirectStreams(c.url, pageReferer, 0);
+        const langLabel =
+          c.lang === 'LAT' ? 'Latino' : c.lang === 'ESP' ? 'Castellano' : 'VOSE';
+        const hostLabel =
+          c.serverName === 'vidhide'
+            ? 'VidHide'
+            : c.serverName === 'streamwish'
+              ? 'StreamWish'
+              : c.serverName === 'filemoon'
+                ? 'FileMoon'
+                : 'Espejo';
+        return streams.map((hit, idx) => ({
+          ...hit,
+          lang: c.lang,
+          sourceName: `HTML5 · ${langLabel} (${hostLabel}${idx > 0 ? ` ${idx + 1}` : ''})`,
+          label: `${langLabel} · ${hostLabel}${idx > 0 ? ` #${idx + 1}` : ''}`,
+        }));
+      })
+    );
+
+    // Flatten and deduplicate by stream URL
+    const seen = new Set<string>();
+    const results: ExtractedStreamHit[] = [];
+    for (const batch of probedBatches) {
+      for (const hit of batch) {
+        if (!hit || seen.has(hit.streamUrl)) continue;
+        seen.add(hit.streamUrl);
+        results.push(hit);
+      }
+    }
+    return results;
+  } catch {
+    return [];
+  }
 }
 
 function buildSourceCandidates(
@@ -406,17 +760,18 @@ function buildSourceCandidates(
   season: number,
   episode: number,
   mode: Html5Mode
-): Array<{ label: string; url: string; referer: string }> {
-  const list: Array<{ label: string; url: string; referer: string }> = [];
+): Array<{ label: string; lang: string; url: string; referer: string }> {
+  const list: Array<{ label: string; lang: string; url: string; referer: string }> = [];
   const vidnestBase = decodeHostBytes(HOST_BYTES.vidnest);
-  const vidsrcBase = decodeHostBytes(HOST_BYTES.vidsrc);
   const vidrockBase = decodeHostBytes(HOST_BYTES.vidrock);
-  const vidprimeBase = decodeHostBytes(HOST_BYTES.vidprime);
   const vidlinkBase = decodeHostBytes(HOST_BYTES.vidlink);
+  const autoembedBase = decodeHostBytes(HOST_BYTES.autoembed);
+  const xpassBase = decodeHostBytes(HOST_BYTES.xpass);
 
-  if (mode === 'dub-es') {
+  if (mode === 'dub-es' || mode === 'dub-es-alt' || mode === 'dub-es-multi') {
     list.push({
-      label: 'HTML5 · Doblaje ES',
+      label: 'VidNest · ES',
+      lang: 'ES',
       url:
         tipo === 'tv'
           ? `${vidnestBase}tv/${tmdbId}/${season}/${episode}?lang=es`
@@ -424,7 +779,8 @@ function buildSourceCandidates(
       referer: vidnestBase,
     });
     list.push({
-      label: 'HTML5 · Multi-Audio ES',
+      label: 'VidLink · Multi',
+      lang: 'MULTI',
       url:
         tipo === 'tv'
           ? `${vidlinkBase}tv/${tmdbId}/${season}/${episode}`
@@ -432,33 +788,27 @@ function buildSourceCandidates(
       referer: vidlinkBase,
     });
     list.push({
-      label: 'HTML5 · HD Multi',
+      label: 'AutoEmbed · Multi',
+      lang: 'MULTI',
       url:
         tipo === 'tv'
-          ? `${vidrockBase}tv/${tmdbId}/${season}/${episode}`
-          : `${vidrockBase}movie/${tmdbId}`,
-      referer: vidrockBase,
+          ? `${autoembedBase}tv/tmdb/${tmdbId}-${season}-${episode}`
+          : `${autoembedBase}movie/tmdb/${tmdbId}`,
+      referer: autoembedBase,
+    });
+    list.push({
+      label: 'XPass · Multi',
+      lang: 'MULTI',
+      url:
+        tipo === 'tv'
+          ? `${xpassBase}tv/${tmdbId}/${season}/${episode}`
+          : `${xpassBase}movie/${tmdbId}`,
+      referer: xpassBase,
     });
   } else {
-    const langParam = mode === 'sub-ar' ? 'ar' : 'es';
     list.push({
-      label: mode === 'sub-ar' ? 'HTML5 · Sub Árabe' : 'HTML5 · Sub Español',
-      url:
-        tipo === 'tv'
-          ? `${vidsrcBase}tv?tmdb=${tmdbId}&season=${season}&episode=${episode}&ds_lang=${langParam}`
-          : `${vidsrcBase}movie?tmdb=${tmdbId}&ds_lang=${langParam}`,
-      referer: vidsrcBase,
-    });
-    list.push({
-      label: 'HTML5 · HD',
-      url:
-        tipo === 'tv'
-          ? `${vidprimeBase}tv/${tmdbId}/${season}/${episode}`
-          : `${vidprimeBase}movie/${tmdbId}`,
-      referer: vidprimeBase,
-    });
-    list.push({
-      label: 'HTML5 · Alt',
+      label: 'VidRock · Alt',
+      lang: 'SUB',
       url:
         tipo === 'tv'
           ? `${vidrockBase}tv/${tmdbId}/${season}/${episode}`
@@ -469,6 +819,23 @@ function buildSourceCandidates(
   return list;
 }
 
+function isDubMode(mode: Html5Mode): boolean {
+  return mode === 'dub-es' || mode === 'dub-es-alt' || mode === 'dub-es-multi';
+}
+
+function parseHtml5Mode(raw: string): Html5Mode {
+  const clean = raw.toLowerCase();
+  if (
+    clean === 'sub-ar' ||
+    clean === 'dub-es' ||
+    clean === 'dub-es-alt' ||
+    clean === 'dub-es-multi'
+  ) {
+    return clean;
+  }
+  return 'sub-es';
+}
+
 async function handleHtml5Extract(url: URL, env: ExtractorEnv): Promise<Response> {
   const tipoRaw = (url.searchParams.get('type') || 'movie').toLowerCase();
   const tipo: 'movie' | 'tv' = tipoRaw === 'tv' ? 'tv' : 'movie';
@@ -477,22 +844,27 @@ async function handleHtml5Extract(url: URL, env: ExtractorEnv): Promise<Response
   const episode = Math.max(1, Math.min(5000, Number(url.searchParams.get('e') || 1) || 1));
   const imdbRaw = (url.searchParams.get('imdb') || '').trim();
   const imdbId = /^tt\d{5,12}$/.test(imdbRaw) ? imdbRaw : '';
-  const modeRaw = (url.searchParams.get('mode') || 'sub-es').toLowerCase();
-  const mode: Html5Mode =
-    modeRaw === 'sub-ar' || modeRaw === 'dub-es' ? modeRaw : 'sub-es';
+  const mode = parseHtml5Mode(url.searchParams.get('mode') || 'sub-es');
 
   if (!Number.isFinite(tmdbId) || tmdbId <= 0 || tmdbId > 999_999_999) {
     return jsonResponse({ error: 'Identificador TMDB inválido.' }, 400);
   }
 
   const origin = url.origin;
-  const cacheKey = `${origin}:${tipo}:${tmdbId}:${season}:${episode}:${mode}`;
+  const cacheKey = `${origin}:v2:${tipo}:${tmdbId}:${imdbId}:${season}:${episode}:${mode}`;
   const cached = MEMORY_CACHE.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return jsonResponse(cached.payload, 200);
   }
 
-  const fallbackProviderId = mode === 'dub-es' ? 'vidlink-es' : 'vidsrc-sh';
+  const fallbackProviderId =
+    mode === 'dub-es'
+      ? 'embed69-es'
+      : mode === 'dub-es-alt'
+        ? 'vidnest-es'
+        : mode === 'dub-es-multi'
+          ? 'autoembed-es'
+          : 'vidsrc-sh';
 
   // Run subtitle resolution (ES/AR) in parallel with stream extraction
   const subtitlePromise =
@@ -509,13 +881,16 @@ async function handleHtml5Extract(url: URL, env: ExtractorEnv): Promise<Response
         )
       : Promise.resolve('');
 
-  const streamPromise = (async (): Promise<{
-    streamUrl: string;
-    referer: string;
-    sourceName: string;
-    subFromUpstream?: string;
-  } | null> => {
-    // 1. Optional custom upstream extractor set via Worker/server secret/env
+  const streamsPromise = (async (): Promise<ExtractedStreamHit[]> => {
+    const collected: ExtractedStreamHit[] = [];
+    const seen = new Set<string>();
+    const pushUnique = (hit: ExtractedStreamHit | null) => {
+      if (!hit || !assertSafePublicHttpUrl(hit.streamUrl) || seen.has(hit.streamUrl)) return;
+      seen.add(hit.streamUrl);
+      collected.push(hit);
+    };
+
+    // 1. Optional custom upstream extractor set via Worker/server env
     const customUpstream = assertSafePublicHttpUrl(env.EXTRACTOR_UPSTREAM_URL || '');
     if (customUpstream) {
       const upUrl = new URL(`${customUpstream.toString().replace(/\/+$/, '')}/html5`);
@@ -535,18 +910,20 @@ async function handleHtml5Extract(url: URL, env: ExtractorEnv): Promise<Response
             sourceName?: string;
           };
           if (json.videoUrl && assertSafePublicHttpUrl(json.videoUrl)) {
-            return {
+            pushUnique({
               streamUrl: json.videoUrl,
               referer:
                 json.referer && assertSafePublicHttpUrl(json.referer)
                   ? json.referer
                   : customUpstream.origin,
               sourceName: json.sourceName || 'Extractor HTML5',
+              label: json.sourceName || 'Servidor Principal',
+              lang: isDubMode(mode) ? 'ES' : 'SUB',
               subFromUpstream:
                 json.subtitleUrl && assertSafePublicHttpUrl(json.subtitleUrl)
                   ? json.subtitleUrl
                   : '',
-            };
+            });
           }
         } catch {
           // Continue to built-in extractors
@@ -554,50 +931,138 @@ async function handleHtml5Extract(url: URL, env: ExtractorEnv): Promise<Response
       }
     }
 
-    // 2. Built-in multi-source HTML/JSON stream extraction
-    const candidates = buildSourceCandidates(tipo, tmdbId, season, episode, mode);
-    const probes = await Promise.all(
-      candidates.map(async (c) => {
-        const hit = await probePageForDirectStream(c.url, c.referer, 0);
-        return hit ? { ...hit, sourceName: c.label } : null;
-      })
-    );
-    return probes.find((p): p is NonNullable<typeof p> => p !== null) || null;
+    // 2. Built-in verified multi-mirror extractors per mode
+    if (isDubMode(mode)) {
+      const langOrder =
+        mode === 'dub-es-alt' ? ['ESP', 'LAT'] : ['LAT', 'ESP'];
+      const [embed69Hits, vidprimeHit] = await Promise.all([
+        extractAllFromEmbed69Aes(tipo, imdbId, season, episode, langOrder),
+        mode === 'dub-es-multi'
+          ? extractFromVidprimeApi(tipo, tmdbId, season, episode)
+          : Promise.resolve(null),
+      ]);
+
+      if (mode === 'dub-es-multi') {
+        pushUnique(vidprimeHit);
+        embed69Hits.forEach(pushUnique);
+      } else {
+        embed69Hits.forEach(pushUnique);
+        // For dub-es-alt, rotate so the second verified mirror takes priority when available
+        if (mode === 'dub-es-alt' && collected.length > 1) {
+          const hasEspFirst = collected[0].lang === 'ESP';
+          if (!hasEspFirst) {
+            const second = collected.splice(1, 1)[0];
+            collected.unshift(second);
+          }
+        }
+      }
+
+      // If no direct dubbed hits yet, try multi-audio backup + lightweight scrapers
+      if (collected.length === 0) {
+        const [fallbackVidprime, ...probes] = await Promise.all([
+          mode !== 'dub-es-multi'
+            ? extractFromVidprimeApi(tipo, tmdbId, season, episode)
+            : Promise.resolve(null),
+          ...buildSourceCandidates(tipo, tmdbId, season, episode, mode).map(async (c) => {
+            const hits = await probePageForDirectStreams(c.url, c.referer, 0);
+            return hits[0]
+              ? {
+                  ...hits[0],
+                  sourceName: `HTML5 · ${c.label}`,
+                  label: c.label,
+                  lang: c.lang,
+                }
+              : null;
+          }),
+        ]);
+        pushUnique(fallbackVidprime);
+        probes.forEach(pushUnique);
+      }
+    } else {
+      const [vidprimeHit, subHits] = await Promise.all([
+        extractFromVidprimeApi(tipo, tmdbId, season, episode),
+        extractAllFromEmbed69Aes(tipo, imdbId, season, episode, ['SUB']),
+      ]);
+      pushUnique(vidprimeHit);
+      subHits.forEach(pushUnique);
+
+      if (collected.length === 0) {
+        const probes = await Promise.all(
+          buildSourceCandidates(tipo, tmdbId, season, episode, mode).map(async (c) => {
+            const hits = await probePageForDirectStreams(c.url, c.referer, 0);
+            return hits[0]
+              ? {
+                  ...hits[0],
+                  sourceName: `HTML5 · ${c.label}`,
+                  label: c.label,
+                  lang: c.lang,
+                }
+              : null;
+          })
+        );
+        probes.forEach(pushUnique);
+      }
+    }
+
+    return collected.slice(0, 8);
   })();
 
-  const [resolvedSubtitleUrl, resolvedStream] = await Promise.all([subtitlePromise, streamPromise]);
+  const [resolvedSubtitleUrl, resolvedStreams] = await Promise.all([
+    subtitlePromise,
+    streamsPromise,
+  ]);
 
+  const toProxiedStreamUrl = (hit: ExtractedStreamHit): string => {
+    const proxied = `${origin}/api/proxy?url=${encodeURIComponent(
+      hit.streamUrl
+    )}&ref=${encodeURIComponent(hit.referer)}`;
+    return proxied.length <= 980 ? proxied : hit.streamUrl;
+  };
+
+  const toProxiedSubUrl = (rawSub: string): string => {
+    if (!rawSub) return '';
+    const proxied = `${origin}/api/subtitles?url=${encodeURIComponent(rawSub)}`;
+    return proxied.length <= 980 ? proxied : '';
+  };
+
+  const primaryHit = resolvedStreams[0] || null;
   let finalSubtitleUrl = resolvedSubtitleUrl;
-  if (!finalSubtitleUrl && resolvedStream?.subFromUpstream) {
-    finalSubtitleUrl = `${origin}/api/subtitles?url=${encodeURIComponent(
-      resolvedStream.subFromUpstream
-    )}`;
+  if (!finalSubtitleUrl && primaryHit?.subFromUpstream) {
+    finalSubtitleUrl = toProxiedSubUrl(primaryHit.subFromUpstream);
   }
+  const safeFinalSub = finalSubtitleUrl.length <= 980 ? finalSubtitleUrl : '';
+
+  const mirrors: Html5Mirror[] = resolvedStreams.map((hit, idx) => ({
+    id: `${mode}-m${idx}`,
+    label: hit.label,
+    videoUrl: toProxiedStreamUrl(hit),
+    subtitleUrl: hit.subFromUpstream ? toProxiedSubUrl(hit.subFromUpstream) || safeFinalSub : safeFinalSub,
+    sourceName: hit.sourceName,
+    lang: hit.lang,
+  }));
 
   let payload: Html5ExtractResult;
-  if (resolvedStream?.streamUrl) {
-    const proxiedStream = `${origin}/api/proxy?url=${encodeURIComponent(
-      resolvedStream.streamUrl
-    )}&ref=${encodeURIComponent(resolvedStream.referer)}`;
-
+  if (primaryHit && mirrors.length > 0) {
     payload = {
       status: 'ready',
       mode,
-      videoUrl: proxiedStream.length <= 980 ? proxiedStream : resolvedStream.streamUrl,
-      subtitleUrl: finalSubtitleUrl.length <= 980 ? finalSubtitleUrl : '',
+      videoUrl: mirrors[0].videoUrl,
+      subtitleUrl: safeFinalSub,
       qualityLabel: 'Máx. calidad (Auto)',
-      sourceName: resolvedStream.sourceName,
+      sourceName: primaryHit.sourceName,
       fallbackProviderId,
+      mirrors,
     };
   } else {
     payload = {
       status: 'embed_fallback',
       mode,
       videoUrl: '',
-      subtitleUrl: finalSubtitleUrl.length <= 980 ? finalSubtitleUrl : '',
+      subtitleUrl: safeFinalSub,
       qualityLabel: 'Embed HD',
       sourceName: 'Respaldo Embed',
       fallbackProviderId,
+      mirrors: [],
     };
   }
 
@@ -606,31 +1071,70 @@ async function handleHtml5Extract(url: URL, env: ExtractorEnv): Promise<Response
     if (firstKey) MEMORY_CACHE.delete(firstKey);
   }
   MEMORY_CACHE.set(cacheKey, {
-    expiresAt: Date.now() + (payload.status === 'ready' ? CACHE_TTL_MS : 90_000),
+    expiresAt: Date.now() + (payload.status === 'ready' ? CACHE_TTL_MS : 60_000),
     payload,
   });
 
   return jsonResponse(payload, 200);
 }
 
+async function decodeSubtitleBytes(buf: ArrayBuffer, encodingHint: string): Promise<string> {
+  let rawBytes = new Uint8Array(buf);
+
+  // Transparently gunzip if OpenSubtitles .gz payload
+  if (rawBytes.length >= 2 && rawBytes[0] === 0x1f && rawBytes[1] === 0x8b && typeof DecompressionStream !== 'undefined') {
+    try {
+      const stream = new Response(rawBytes).body!.pipeThrough(new DecompressionStream('gzip'));
+      const decompressed = await new Response(stream).arrayBuffer();
+      rawBytes = new Uint8Array(decompressed);
+    } catch {
+      // Fall back to original buffer if decompression fails
+    }
+  }
+
+  // Try strict UTF-8 first; if invalid bytes appear, decode using OpenSubtitles charset (e.g. windows-1256 / windows-1252)
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(rawBytes);
+  } catch {
+    const lower = encodingHint.toLowerCase();
+    const mapped =
+      lower.includes('1256') || lower.includes('arab')
+        ? 'windows-1256'
+        : lower.includes('1252') || lower.includes('iso-8859')
+          ? 'windows-1252'
+          : 'windows-1252';
+    try {
+      return new TextDecoder(mapped).decode(rawBytes);
+    } catch {
+      return new TextDecoder('utf-8').decode(rawBytes);
+    }
+  }
+}
+
 async function handleSubtitleProxy(url: URL): Promise<Response> {
   const targetRaw = url.searchParams.get('url') || '';
+  const encHint = (url.searchParams.get('enc') || '').slice(0, 32);
   const targetUrl = assertSafePublicHttpUrl(targetRaw);
   if (!targetUrl) {
     return jsonResponse({ error: 'URL de subtítulos inválida.' }, 400);
   }
 
-  const upstream = await fetchWithTimeout(targetUrl.toString(), 4000, {
+  const upstream = await fetchWithTimeout(targetUrl.toString(), 4500, {
     Referer: `${targetUrl.origin}/`,
-    Accept: 'text/vtt, text/plain, application/x-subrip, */*',
+    Accept: 'text/vtt, text/plain, application/x-subrip, application/x-gzip, */*',
   });
 
   if (!upstream || !upstream.ok) {
     return new Response('Subtitle not available', { status: 502, headers: CORS_HEADERS });
   }
 
-  const text = await upstream.text();
-  if (!text || text.length > 2_000_000 || /^\s*<!doctype\s+html/i.test(text)) {
+  const buf = await upstream.arrayBuffer();
+  if (buf.byteLength === 0 || buf.byteLength > 2_500_000) {
+    return new Response('Invalid subtitle content', { status: 415, headers: CORS_HEADERS });
+  }
+
+  const text = await decodeSubtitleBytes(buf, encHint);
+  if (!text || /^\s*<!doctype\s+html/i.test(text)) {
     return new Response('Invalid subtitle content', { status: 415, headers: CORS_HEADERS });
   }
 
@@ -691,12 +1195,14 @@ async function handleMediaProxy(request: Request, url: URL): Promise<Response> {
   }
 
   const ctype = (upstream.headers.get('content-type') || '').toLowerCase();
+  const lowerPath = targetUrl.pathname.toLowerCase();
   const isPlaylist =
-    targetUrl.pathname.toLowerCase().endsWith('.m3u8') ||
+    lowerPath.endsWith('.m3u8') ||
+    lowerPath.endsWith('master.txt') ||
     ctype.includes('mpegurl') ||
     ctype.includes('x-mpegurl');
 
-  if (isPlaylist) {
+  if (isPlaylist || ctype.includes('text/plain')) {
     const manifestText = await upstream.text();
     if (!manifestText.includes('#EXTM3U')) {
       return new Response('Invalid HLS playlist', { status: 415, headers: CORS_HEADERS });

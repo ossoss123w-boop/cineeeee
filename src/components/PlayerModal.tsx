@@ -46,6 +46,7 @@ import {
 } from '../services/firestoreService';
 import type {
   EpisodeSummary,
+  Html5MirrorOption,
   MediaType,
   PlayerTarget,
   ServerGroup,
@@ -132,6 +133,44 @@ function isHlsStream(url: string): boolean {
   return /\.m3u8(\?|$)/i.test(url) || url.toLowerCase().includes('m3u8');
 }
 
+function isDubPreset(mode: string): boolean {
+  return mode.startsWith('dub-es');
+}
+
+function getDefaultFallbackProviderId(mode: string, hasImdb: boolean): string {
+  if (mode === 'dub-es') return hasImdb ? 'embed69-es' : 'vidnest-es';
+  if (mode === 'dub-es-alt') return 'vidnest-es';
+  if (mode === 'dub-es-multi') return 'autoembed-es';
+  return 'vidsrc-sh';
+}
+
+function sanitizeDirectStreamUrl(rawUrl: string | null | undefined): string {
+  const clean = sanitizeHttpUrl(rawUrl);
+  if (!clean) return '';
+  try {
+    const parsed = new URL(clean);
+    const lowerHash = parsed.hash.toLowerCase();
+    const lowerPath = parsed.pathname.toLowerCase();
+    // Reject SPA app links (#watch/, #movies, etc.) or embed HTML wrapper routes
+    if (lowerHash.includes('watch/') || lowerHash.includes('movie') || lowerHash.includes('tv')) {
+      return '';
+    }
+    if (
+      typeof window !== 'undefined' &&
+      parsed.origin === window.location.origin &&
+      !lowerPath.startsWith('/api/proxy')
+    ) {
+      return '';
+    }
+    if (!lowerPath.startsWith('/api/proxy') && (/\/embed\//i.test(lowerPath) || /\/f\/tt\d+/i.test(lowerPath))) {
+      return '';
+    }
+    return clean;
+  } catch {
+    return '';
+  }
+}
+
 export function PlayerModal({
   target,
   roomId,
@@ -170,23 +209,35 @@ export function PlayerModal({
   );
 
   // Direct HTML5 stream + subtitles per preset
-  const [directUrlInput, setDirectUrlInput] = useState<string>(target?.directVideoUrl || '');
+  const [directUrlInput, setDirectUrlInput] = useState<string>(
+    sanitizeDirectStreamUrl(target?.directVideoUrl || '')
+  );
   const [subtitleUrlInput, setSubtitleUrlInput] = useState<string>(target?.directSubtitleUrl || '');
   const [activeDirectUrl, setActiveDirectUrl] = useState<string>(
-    sanitizeHttpUrl(target?.directVideoUrl || '')
+    sanitizeDirectStreamUrl(target?.directVideoUrl || '')
   );
   const [activeSubtitleUrl, setActiveSubtitleUrl] = useState<string>(
     sanitizeHttpUrl(target?.directSubtitleUrl || '')
   );
   const [presetStreams, setPresetStreams] = useState<
-    Record<number, { videoUrl: string; subtitleUrl: string }>
+    Record<number, { videoUrl: string; subtitleUrl: string; mirrors?: Html5MirrorOption[] }>
   >({});
+  const [availableMirrors, setAvailableMirrors] = useState<Html5MirrorOption[]>([]);
+  const [activeMirrorId, setActiveMirrorId] = useState<string>('');
   const [resolvedTrackSrc, setResolvedTrackSrc] = useState<string>('');
   const [resolvingWorkerPreset, setResolvingWorkerPreset] = useState<boolean>(false);
   const [showManualDirectForm, setShowManualDirectForm] = useState<boolean>(false);
   const [autoFallbackNotice, setAutoFallbackNotice] = useState<string>('');
   const [embedSubLangOverride, setEmbedSubLangOverride] = useState<'es' | 'ar' | ''>('');
   const autoExtractKeyRef = useRef<string>('');
+  const extractReqSeqRef = useRef<number>(0);
+  const failedMirrorUrlsRef = useRef<Set<string>>(new Set());
+  const availableMirrorsRef = useRef<Html5MirrorOption[]>([]);
+  const activeSubtitleUrlRef = useRef<string>(sanitizeHttpUrl(target?.directSubtitleUrl || ''));
+  const displayClockSecRef = useRef<number>(target?.resumeSeconds || 0);
+  const rotateToNextMirrorRef = useRef<(failedUrl: string, reason: 'hls' | 'video') => void>(
+    () => {}
+  );
 
   // HLS quality & resolution state
   const [hlsQualities, setHlsQualities] = useState<Html5QualityOption[]>([]);
@@ -257,17 +308,22 @@ export function PlayerModal({
     setEpisodio(target.episodio || 1);
     setEpisodes(target.episodes || []);
 
-    const isDirect = Boolean(target.directVideoUrl);
+    const safeVideo = sanitizeDirectStreamUrl(target.directVideoUrl || '');
+    const safeSub = sanitizeHttpUrl(target.directSubtitleUrl || '');
+    const isDirect = Boolean(safeVideo);
     const initialLoc = getProviderLocation(target.preferredServerId || defaultProvider);
     setServerGroup(isDirect ? 'direct' : initialLoc.serverGroup);
     setServerIdx(isDirect ? 0 : initialLoc.serverIdx);
-
-    const safeVideo = sanitizeHttpUrl(target.directVideoUrl || '');
-    const safeSub = sanitizeHttpUrl(target.directSubtitleUrl || '');
     setActiveDirectUrl(safeVideo);
     setActiveSubtitleUrl(safeSub);
-    setDirectUrlInput(target.directVideoUrl || '');
-    setSubtitleUrlInput(target.directSubtitleUrl || '');
+    setDirectUrlInput(safeVideo);
+    setSubtitleUrlInput(safeSub);
+    setAutoFallbackNotice('');
+    setPresetStreams({});
+    setAvailableMirrors([]);
+    setActiveMirrorId('');
+    failedMirrorUrlsRef.current.clear();
+    autoExtractKeyRef.current = '';
 
     const startSec = Math.max(0, target.resumeSeconds || 0);
     setPositionSeconds(startSec);
@@ -496,6 +552,22 @@ export function PlayerModal({
         }
       });
 
+      hls.on(Hls.Events.ERROR, (_evt, data) => {
+        if (!data.fatal) return;
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+          hls.startLoad();
+          return;
+        }
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          hls.recoverMediaError();
+          return;
+        }
+        // Unrecoverable HLS stream error -> try next verified mirror, then Embed fallback
+        hls.destroy();
+        if (hlsRef.current === hls) hlsRef.current = null;
+        rotateToNextMirrorRef.current(streamUrl, 'hls');
+      });
+
       return () => {
         hls.destroy();
         if (hlsRef.current === hls) hlsRef.current = null;
@@ -508,7 +580,7 @@ export function PlayerModal({
     return () => {
       vid.removeAttribute('src');
     };
-  }, [activeDirectUrl, serverGroup, serverIdx]);
+  }, [activeDirectUrl, serverGroup, serverIdx, activeHtml5Preset.modeKey]);
 
   // Apply remote Watch2Together state onto local state + <video>
   const applyRemoteRoomState = useCallback(
@@ -564,12 +636,22 @@ export function PlayerModal({
       setServerGroup(remote.serverGroup);
       setServerIdx(remote.serverIdx);
       if (remote.serverGroup === 'direct') {
-        const cleanUrl = sanitizeHttpUrl(remote.serverUrl || '');
+        const cleanUrl = sanitizeDirectStreamUrl(remote.serverUrl || '');
         const cleanSub = sanitizeHttpUrl(remote.subtitleUrl || '');
         setActiveDirectUrl(cleanUrl);
         setActiveSubtitleUrl(cleanSub);
-        if (cleanUrl) setDirectUrlInput(cleanUrl);
+        if (cleanUrl) {
+          setDirectUrlInput(cleanUrl);
+          setAutoFallbackNotice('');
+          const matchedMirror = availableMirrorsRef.current.find(
+            (m) => sanitizeDirectStreamUrl(m.videoUrl) === cleanUrl
+          );
+          if (matchedMirror) setActiveMirrorId(matchedMirror.id);
+        }
         setSubtitleUrlInput(cleanSub);
+      } else {
+        // Switching away from HTML5 direct to Embed -> ensure <video> is unmounted cleanly
+        setActiveDirectUrl('');
       }
       setTemporada(remote.season);
       setEpisodio(remote.episode);
@@ -581,7 +663,8 @@ export function PlayerModal({
       if (remote.actorName) setLastSyncActor(remote.actorName);
 
       const videoEl = videoRef.current;
-      if (videoEl && remote.serverGroup === 'direct' && remote.serverUrl) {
+      const safeRemoteStream = sanitizeDirectStreamUrl(remote.serverUrl || '');
+      if (videoEl && remote.serverGroup === 'direct' && safeRemoteStream) {
         runWithRemoteSyncGuard(() => {
           if (Math.abs(videoEl.currentTime - targetSec) > 0.65) {
             videoEl.currentTime = targetSec;
@@ -1064,9 +1147,11 @@ export function PlayerModal({
       const preset = getHtml5PresetByIdx(presetIdx);
       const targetSeason = opts.seasonOverride ?? temporada;
       const targetEp = opts.episodeOverride ?? episodio;
+      const reqId = ++extractReqSeqRef.current;
 
       setResolvingWorkerPreset(true);
       setAutoFallbackNotice('');
+      failedMirrorUrlsRef.current.clear();
       try {
         const workerRes = await resolveWorkerHtml5Source({
           tipo,
@@ -1077,18 +1162,46 @@ export function PlayerModal({
           mode: preset.modeKey,
         });
 
-        if (workerRes && workerRes.status === 'ready' && workerRes.videoUrl) {
+        // Ignore stale response if user already switched server tabs
+        if (extractReqSeqRef.current !== reqId) return;
+
+        const cleanExtractedVideo = sanitizeDirectStreamUrl(workerRes?.videoUrl || '');
+        if (workerRes && workerRes.status === 'ready' && cleanExtractedVideo) {
           const nextSub = preset.subtitleEnabled ? workerRes.subtitleUrl : '';
+          const sanitizedMirrors = (workerRes.mirrors || [])
+            .map((m) => ({ ...m, videoUrl: sanitizeDirectStreamUrl(m.videoUrl) }))
+            .filter((m) => Boolean(m.videoUrl));
+          const finalMirrors: Html5MirrorOption[] =
+            sanitizedMirrors.length > 0
+              ? sanitizedMirrors
+              : [
+                  {
+                    id: `${preset.modeKey}-primary`,
+                    label: workerRes.sourceName || preset.shortLabel,
+                    videoUrl: cleanExtractedVideo,
+                    subtitleUrl: nextSub,
+                    sourceName: workerRes.sourceName || 'Extractor HTML5',
+                    lang: isDubPreset(preset.modeKey) ? 'ES' : preset.trackLang.toUpperCase(),
+                  },
+                ];
+          const primaryMirror = finalMirrors[0];
+
           setServerGroup('direct');
           setServerIdx(preset.serverIdx);
           setEmbedSubLangOverride('');
-          setActiveDirectUrl(workerRes.videoUrl);
+          setAvailableMirrors(finalMirrors);
+          setActiveMirrorId(primaryMirror.id);
+          setActiveDirectUrl(cleanExtractedVideo);
           setActiveSubtitleUrl(nextSub);
-          setDirectUrlInput(workerRes.videoUrl);
+          setDirectUrlInput(cleanExtractedVideo);
           setSubtitleUrlInput(nextSub);
           setPresetStreams((prev) => ({
             ...prev,
-            [preset.serverIdx]: { videoUrl: workerRes.videoUrl, subtitleUrl: nextSub },
+            [preset.serverIdx]: {
+              videoUrl: cleanExtractedVideo,
+              subtitleUrl: nextSub,
+              mirrors: finalMirrors,
+            },
           }));
           resumeAppliedRef.current = false;
 
@@ -1099,7 +1212,7 @@ export function PlayerModal({
             serverGroup: 'direct',
             serverIdx: preset.serverIdx,
             serverLabel: preset.nombre,
-            serverUrl: workerRes.videoUrl,
+            serverUrl: cleanExtractedVideo,
             subtitleUrl: nextSub,
             season: targetSeason,
             episode: targetEp,
@@ -1107,6 +1220,8 @@ export function PlayerModal({
           return;
         }
 
+        setAvailableMirrors([]);
+        setActiveMirrorId('');
         const autoSub = preset.subtitleEnabled ? workerRes?.subtitleUrl || '' : '';
         if (autoSub) {
           setActiveSubtitleUrl(autoSub);
@@ -1114,10 +1229,16 @@ export function PlayerModal({
         }
 
         if (opts.allowFallback) {
-          const fallbackId =
+          const requestedId =
             workerRes?.fallbackProviderId ||
-            (preset.modeKey === 'dub-es' ? 'vidlink-es' : 'vidsrc-sh');
-          const loc = getProviderLocation(fallbackId);
+            getDefaultFallbackProviderId(preset.modeKey, Boolean(imdbId));
+          const requestedLoc = getProviderLocation(requestedId);
+          const resolvedProv =
+            requestedLoc.provider.requiresImdb && !imdbId
+              ? getProviderById('vidnest-es')
+              : requestedLoc.provider;
+          const loc = getProviderLocation(resolvedProv.id);
+
           let fallbackUrl = resolveProviderUrl(
             loc.provider,
             tipo,
@@ -1133,9 +1254,10 @@ export function PlayerModal({
             setEmbedSubLangOverride('');
           }
 
+          setActiveDirectUrl('');
+          setDirectUrlInput('');
           setServerGroup(loc.serverGroup);
           setServerIdx(loc.serverIdx);
-          setActiveDirectUrl('');
           setAutoFallbackNotice(
             `Sin enlace HTML5 directo disponible ahora para este título; reproduciendo respaldo ${loc.provider.nombre} automáticamente.`
           );
@@ -1154,19 +1276,90 @@ export function PlayerModal({
           });
         }
       } finally {
-        setResolvingWorkerPreset(false);
+        if (extractReqSeqRef.current === reqId) {
+          setResolvingWorkerPreset(false);
+        }
       }
     },
     [tmdbId, tipo, temporada, episodio, imdbId, displayClockSec, durationSeconds]
   );
+
+  // Keep refs synchronized for HLS / <video> error rotation without re-mounting HLS
+  useEffect(() => {
+    availableMirrorsRef.current = availableMirrors;
+  }, [availableMirrors]);
+
+  useEffect(() => {
+    activeSubtitleUrlRef.current = activeSubtitleUrl;
+  }, [activeSubtitleUrl]);
+
+  useEffect(() => {
+    displayClockSecRef.current = displayClockSec;
+  }, [displayClockSec]);
+
+  rotateToNextMirrorRef.current = (failedUrl: string, reason: 'hls' | 'video') => {
+    const normalizedFail = sanitizeDirectStreamUrl(failedUrl);
+    if (normalizedFail) {
+      failedMirrorUrlsRef.current.add(normalizedFail);
+    }
+    const nextMirror = availableMirrorsRef.current.find((m) => {
+      const clean = sanitizeDirectStreamUrl(m.videoUrl);
+      return clean && !failedMirrorUrlsRef.current.has(clean);
+    });
+    if (nextMirror) {
+      const nextUrl = sanitizeDirectStreamUrl(nextMirror.videoUrl);
+      const nextSub = activeHtml5Preset.subtitleEnabled
+        ? sanitizeHttpUrl(nextMirror.subtitleUrl || activeSubtitleUrlRef.current)
+        : '';
+      setActiveMirrorId(nextMirror.id);
+      setActiveDirectUrl(nextUrl);
+      setDirectUrlInput(nextUrl);
+      if (nextSub) {
+        setActiveSubtitleUrl(nextSub);
+        setSubtitleUrlInput(nextSub);
+      }
+      setAutoFallbackNotice(
+        `El espejo anterior no respondió; cambiando automáticamente a ${nextMirror.label}.`
+      );
+      resumeAppliedRef.current = false;
+      void broadcastRoomUpdate({
+        isPlaying: true,
+        positionSeconds: displayClockSecRef.current,
+        durationSeconds: latestSyncStateRef.current.durationSeconds,
+        serverGroup: 'direct',
+        serverIdx: activeHtml5Preset.serverIdx,
+        serverLabel: activeHtml5Preset.nombre,
+        serverUrl: nextUrl,
+        subtitleUrl: nextSub,
+      });
+      return;
+    }
+
+    const fallbackId = getDefaultFallbackProviderId(
+      activeHtml5Preset.modeKey,
+      Boolean(imdbId)
+    );
+    const loc = getProviderLocation(fallbackId);
+    setActiveDirectUrl('');
+    setDirectUrlInput('');
+    setServerGroup(loc.serverGroup);
+    setServerIdx(loc.serverIdx);
+    setAutoFallbackNotice(
+      reason === 'hls'
+        ? `El stream HTML5 no respondió; reproduciendo respaldo ${loc.provider.nombre} automáticamente.`
+        : `El enlace directo HTML5 falló; reproduciendo respaldo ${loc.provider.nombre} automáticamente.`
+    );
+  };
 
   // Automatically extract stream when opening or entering an HTML5 room without stream URL
   useEffect(() => {
     if (!isOpen || !tmdbId || roomFull || roomNotFound) return;
     if (serverGroup !== 'direct' || activeDirectUrl) return;
     if (isWatchRoom && !roomDoc) return;
+    // Wait briefly for IMDb ID resolution so OpenSubtitles & Embed69 extract accurately
+    if (!imdbId && imdbLoading) return;
 
-    const reqKey = `${tmdbId}_${tipo}_${temporada}_${episodio}_${serverIdx}_${roomId || 'solo'}`;
+    const reqKey = `${tmdbId}_${tipo}_${temporada}_${episodio}_${serverIdx}_${imdbId}_${roomId || 'solo'}`;
     if (autoExtractKeyRef.current === reqKey) return;
     autoExtractKeyRef.current = reqKey;
 
@@ -1180,6 +1373,8 @@ export function PlayerModal({
     serverGroup,
     serverIdx,
     activeDirectUrl,
+    imdbId,
+    imdbLoading,
     roomFull,
     roomNotFound,
     isWatchRoom,
@@ -1188,21 +1383,29 @@ export function PlayerModal({
     extractHtml5Preset,
   ]);
 
-  // Select one of the 3 HTML5 Watch2Together servers (Sub ES / Sub AR / Dub ES)
+  // Select one of the 5 HTML5 Watch2Together servers (Sub ES / Sub AR / 3x Dub ES)
   const handleSelectHtml5Preset = async (presetIdx: number) => {
     const preset = getHtml5PresetByIdx(presetIdx);
     setServerGroup('direct');
     setServerIdx(preset.serverIdx);
     setAutoFallbackNotice('');
     setEmbedSubLangOverride(preset.modeKey === 'sub-ar' ? 'ar' : '');
+    failedMirrorUrlsRef.current.clear();
     resumeAppliedRef.current = false;
 
     const cached = presetStreams[preset.serverIdx];
-    if (cached?.videoUrl) {
+    const cleanCached = sanitizeDirectStreamUrl(cached?.videoUrl || '');
+    if (cleanCached) {
       const nextSub = preset.subtitleEnabled ? cached.subtitleUrl : '';
-      setActiveDirectUrl(cached.videoUrl);
+      const cachedMirrors = cached.mirrors || [];
+      setAvailableMirrors(cachedMirrors);
+      const matched = cachedMirrors.find(
+        (m) => sanitizeDirectStreamUrl(m.videoUrl) === cleanCached
+      );
+      setActiveMirrorId(matched?.id || cachedMirrors[0]?.id || '');
+      setActiveDirectUrl(cleanCached);
       setActiveSubtitleUrl(nextSub);
-      setDirectUrlInput(cached.videoUrl);
+      setDirectUrlInput(cleanCached);
       setSubtitleUrlInput(nextSub);
       broadcastRoomUpdate({
         isPlaying,
@@ -1211,22 +1414,64 @@ export function PlayerModal({
         serverGroup: 'direct',
         serverIdx: preset.serverIdx,
         serverLabel: preset.nombre,
-        serverUrl: cached.videoUrl,
+        serverUrl: cleanCached,
         subtitleUrl: nextSub,
       });
       return;
     }
 
+    setAvailableMirrors([]);
+    setActiveMirrorId('');
     setActiveDirectUrl('');
-    autoExtractKeyRef.current = `${tmdbId}_${tipo}_${temporada}_${episodio}_${preset.serverIdx}_${roomId || 'solo'}`;
+    autoExtractKeyRef.current = `${tmdbId}_${tipo}_${temporada}_${episodio}_${preset.serverIdx}_${imdbId}_${roomId || 'solo'}`;
     await extractHtml5Preset(preset.serverIdx, { allowFallback: true });
   };
 
+  const handleSelectHtml5Mirror = (mirror: Html5MirrorOption) => {
+    const nextUrl = sanitizeDirectStreamUrl(mirror.videoUrl);
+    if (!nextUrl) return;
+    const preset = activeHtml5Preset;
+    const nextSub = preset.subtitleEnabled
+      ? sanitizeHttpUrl(mirror.subtitleUrl || activeSubtitleUrl)
+      : '';
+    setServerGroup('direct');
+    setActiveMirrorId(mirror.id);
+    setActiveDirectUrl(nextUrl);
+    setDirectUrlInput(nextUrl);
+    if (nextSub) {
+      setActiveSubtitleUrl(nextSub);
+      setSubtitleUrlInput(nextSub);
+    }
+    setAutoFallbackNotice('');
+    setPresetStreams((prev) => ({
+      ...prev,
+      [preset.serverIdx]: {
+        videoUrl: nextUrl,
+        subtitleUrl: nextSub,
+        mirrors: availableMirrors,
+      },
+    }));
+    resumeAppliedRef.current = false;
+    void broadcastRoomUpdate({
+      isPlaying: true,
+      positionSeconds: displayClockSec,
+      durationSeconds,
+      serverGroup: 'direct',
+      serverIdx: preset.serverIdx,
+      serverLabel: preset.nombre,
+      serverUrl: nextUrl,
+      subtitleUrl: nextSub,
+    });
+  };
+
   const handleSelectEmbedServer = (provId: string) => {
+    extractReqSeqRef.current += 1;
+    setResolvingWorkerPreset(false);
     const loc = getProviderLocation(provId);
     const nextUrl = resolveProviderUrl(loc.provider, tipo, tmdbId, temporada, episodio, imdbId);
     setAutoFallbackNotice('');
     setEmbedSubLangOverride('');
+    setActiveDirectUrl('');
     setServerGroup(loc.serverGroup);
     setServerIdx(loc.serverIdx);
     broadcastRoomUpdate({
@@ -1243,18 +1488,21 @@ export function PlayerModal({
 
   const handleLoadDirectVideo = (e: FormEvent) => {
     e.preventDefault();
-    const safeVideo = sanitizeHttpUrl(directUrlInput);
+    const safeVideo = sanitizeDirectStreamUrl(directUrlInput);
     const safeSub = activeHtml5Preset.subtitleEnabled ? sanitizeHttpUrl(subtitleUrlInput) : '';
     if (!safeVideo) {
       onNotify(
-        'Introduce una URL http:// o https:// válida de vídeo (.mp4, .m3u8 o .webm).',
+        'Pega una URL directa de vídeo válida (.mp4, .m3u8 o .webm), no el enlace de la sala.',
         'warning'
       );
       return;
     }
+    extractReqSeqRef.current += 1;
     const targetIdx = serverGroup === 'direct' ? serverIdx : 0;
     const preset = getHtml5PresetByIdx(targetIdx);
 
+    setAutoFallbackNotice('');
+    setResolvingWorkerPreset(false);
     setServerGroup('direct');
     setServerIdx(preset.serverIdx);
     setActiveDirectUrl(safeVideo);
@@ -1592,6 +1840,9 @@ export function PlayerModal({
                     if (dur > 0) setDurationSeconds(dur);
                     persistHistory(cur, dur);
                   }}
+                  onError={() => {
+                    rotateToNextMirrorRef.current(activeDirectUrl, 'video');
+                  }}
                   className="w-full h-full bg-black object-contain"
                 >
                   {resolvedTrackSrc && activeHtml5Preset.subtitleEnabled && (
@@ -1658,7 +1909,10 @@ export function PlayerModal({
                       type="button"
                       onClick={() =>
                         handleSelectEmbedServer(
-                          activeHtml5Preset.modeKey === 'dub-es' ? 'vidlink-es' : 'vidsrc-sh'
+                          getDefaultFallbackProviderId(
+                            activeHtml5Preset.modeKey,
+                            Boolean(imdbId)
+                          )
                         )
                       }
                       className="px-4 py-2 rounded-xl bg-white hover:bg-zinc-200 text-black text-xs font-bold transition-colors"
@@ -1820,7 +2074,7 @@ export function PlayerModal({
                 <div className="flex items-center gap-2">
                   <Captions className="w-4 h-4 text-[#e50914]" />
                   <h3 className="text-xs sm:text-sm font-bold text-white">
-                    3 Reproductores HTML5 Sincronizados · Máxima Calidad
+                    5 Reproductores HTML5 Sincronizados · Máxima Calidad
                   </h3>
                 </div>
                 <span className="text-[11px] text-emerald-300 font-medium">
@@ -1828,7 +2082,7 @@ export function PlayerModal({
                 </span>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
                 {HTML5_PRESETS.map((preset) => {
                   const isActive =
                     serverGroup === 'direct' && serverIdx === preset.serverIdx;
@@ -1846,7 +2100,7 @@ export function PlayerModal({
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-bold">{preset.shortLabel}</span>
                         <span
-                          className={`text-[10px] font-mono-nums px-1.5 py-0.5 rounded ${
+                          className={`text-[10px] font-mono-nums px-1.5 py-0.5 rounded shrink-0 ${
                             isActive ? 'bg-black/30 text-white' : 'bg-black/40 text-zinc-300'
                           }`}
                         >
@@ -1864,6 +2118,35 @@ export function PlayerModal({
                   );
                 })}
               </div>
+
+              {serverGroup === 'direct' && availableMirrors.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 rounded-xl bg-black/30 border border-white/10 px-3 py-2">
+                  <span className="text-[11px] font-semibold text-emerald-300 shrink-0">
+                    {isDubPreset(activeHtml5Preset.modeKey)
+                      ? `Espejos verificados en Español (${availableMirrors.length}):`
+                      : `Espejos verificados (${availableMirrors.length}):`}
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {availableMirrors.map((mirror) => {
+                      const active = activeMirrorId === mirror.id;
+                      return (
+                        <button
+                          key={mirror.id}
+                          type="button"
+                          onClick={() => handleSelectHtml5Mirror(mirror)}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
+                            active
+                              ? 'bg-emerald-500 border-emerald-300 text-black'
+                              : 'bg-[#1b2030] hover:bg-[#252b40] border-white/10 text-zinc-200'
+                          }`}
+                        >
+                          <span>{mirror.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {autoFallbackNotice && (
                 <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-400/25 text-xs text-amber-200">
@@ -1939,9 +2222,11 @@ export function PlayerModal({
               <div className="rounded-xl border border-emerald-500/25 bg-[#121622]/90 p-3 space-y-2">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-semibold text-emerald-300">
-                    Servidores Embed Doblados (ES / LAT)
+                    Servidores Embed Doblados (ES / LAT / Multi · {dubProviders.length})
                   </span>
-                  <span className="text-[11px] text-emerald-400/80">Castellano · Latino</span>
+                  <span className="text-[11px] text-emerald-400/80">
+                    Latino · Castellano · Multi
+                  </span>
                 </div>
                 <div className="flex flex-wrap gap-2">
                   {dubProviders.map((prov) => {
@@ -2008,6 +2293,10 @@ export function PlayerModal({
                       onClick={() => {
                         setEpisodio(epNum);
                         if (serverGroup === 'direct') {
+                          setPresetStreams({});
+                          setAvailableMirrors([]);
+                          setActiveMirrorId('');
+                          failedMirrorUrlsRef.current.clear();
                           setActiveDirectUrl('');
                           autoExtractKeyRef.current = '';
                           void extractHtml5Preset(serverIdx, {
