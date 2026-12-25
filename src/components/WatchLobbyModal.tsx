@@ -1,5 +1,6 @@
-import { useState, type FormEvent } from 'react';
-import { Tv, X } from 'lucide-react';
+import { useRef, useState, type FormEvent } from 'react';
+import { Keyboard, Tv, X } from 'lucide-react';
+import { useTvNavigation } from '../context/TvNavigationContext';
 import type { MediaItem } from '../types/app';
 import { getTitle } from '../config/tmdb';
 
@@ -18,8 +19,10 @@ export function WatchLobbyModal({
   onJoinRoom,
   onCreateRoom,
 }: WatchLobbyModalProps) {
+  const { openVirtualKeyboardForElement } = useTvNavigation();
   const [codeInput, setCodeInput] = useState('');
   const [creating, setCreating] = useState(false);
+  const codeInputRef = useRef<HTMLInputElement | null>(null);
 
   if (!isOpen) return null;
 
@@ -76,6 +79,8 @@ export function WatchLobbyModal({
           </label>
           <div className="flex gap-2">
             <input
+              ref={codeInputRef}
+              data-tv-default="true"
               id="watch-room-code"
               type="text"
               value={codeInput}
@@ -83,6 +88,14 @@ export function WatchLobbyModal({
               placeholder="Ej: MONTA-AB12CD o enlace"
               className="flex-1 px-3.5 py-2.5 rounded-xl bg-zinc-900 border border-white/15 text-sm text-white placeholder-zinc-500 focus:outline-none"
             />
+            <button
+              type="button"
+              aria-label="Teclado en pantalla para código de sala"
+              onClick={() => codeInputRef.current && openVirtualKeyboardForElement(codeInputRef.current)}
+              className="px-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-200 flex items-center justify-center shrink-0"
+            >
+              <Keyboard className="w-4 h-4" />
+            </button>
             <button
               type="submit"
               className="px-4 py-2.5 rounded-xl bg-white hover:bg-zinc-200 text-black text-xs font-bold shrink-0"

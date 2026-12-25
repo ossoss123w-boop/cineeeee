@@ -231,3 +231,18 @@ video::cue {
   padding: 2px 8px;
 }
 
+/* Foco cinematográfico tipo Netflix para Mando PS4 / Smart TV VIDAA */
+.tv-nav-active button:focus,
+.tv-nav-active a[href]:focus,
+.tv-nav-active input:focus,
+.tv-nav-active textarea:focus,
+.tv-nav-active select:focus,
+.tv-nav-active [role="button"]:focus,
+.tv-nav-active [role="tab"]:focus,
+.tv-nav-active [data-tv-focusable="true"]:focus {
+  outline: 3px solid #ffffff !important;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 6px rgba(229, 9, 20, 0.88), 0 10px 28px rgba(0, 0, 0, 0.75) !important;
+  position: relative;
+  z-index: 25;
+}

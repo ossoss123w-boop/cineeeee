@@ -199,6 +199,7 @@ export function DetailModal({
               <div className="flex flex-wrap items-center gap-2.5 pt-2">
                 <button
                   type="button"
+                  data-tv-default="true"
                   onClick={() =>
                     onPlay(data, mediaType, {
                       season: selectedSeason,

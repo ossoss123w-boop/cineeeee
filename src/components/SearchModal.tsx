@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
-import { Search, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Keyboard, Search, X } from 'lucide-react';
+import { useTvNavigation } from '../context/TvNavigationContext';
 import { getDisplayTypeLabel, getMediaType, getPosterUrl, getRating, getTitle, getYear, tmdbFetch } from '../config/tmdb';
 import type { MediaItem, MediaType } from '../types/app';
 
@@ -18,9 +19,11 @@ export function SearchModal({
   onClose,
   onSelectMedia,
 }: SearchModalProps) {
+  const { openVirtualKeyboardForElement } = useTvNavigation();
   const [queryText, setQueryText] = useState('');
   const [results, setResults] = useState<MediaItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -67,8 +70,11 @@ export function SearchModal({
         <div className="flex items-center gap-3 px-4 py-3.5 border-b border-white/10">
           <Search className="w-5 h-5 text-zinc-400 shrink-0" />
           <input
+            ref={searchInputRef}
+            data-tv-default="true"
             type="text"
             autoFocus
+            aria-label="Buscar películas, series o anime"
             value={queryText}
             onChange={(e) => setQueryText(e.target.value)}
             placeholder="Buscar películas, series o anime..."
@@ -76,9 +82,19 @@ export function SearchModal({
           />
           <button
             type="button"
+            onClick={() => searchInputRef.current && openVirtualKeyboardForElement(searchInputRef.current)}
+            aria-label="Abrir teclado en pantalla"
+            title="Teclado para mando"
+            className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 hover:text-white inline-flex items-center gap-1.5 text-xs font-semibold shrink-0"
+          >
+            <Keyboard className="w-4 h-4" />
+            <span className="hidden sm:inline">Teclado</span>
+          </button>
+          <button
+            type="button"
             onClick={onClose}
             aria-label="Cerrar buscador"
-            className="w-8 h-8 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white flex items-center justify-center"
+            className="w-8 h-8 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white flex items-center justify-center shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
@@ -87,7 +103,7 @@ export function SearchModal({
         <div className="max-h-[65vh] overflow-y-auto p-3 space-y-2">
           {!queryText.trim() ? (
             <p className="text-center text-sm text-zinc-500 py-10">
-              Escribe un título para buscar en tiempo real.
+              Escribe un título para buscar (pulsa ✕ en el mando para usar el teclado).
             </p>
           ) : loading ? (
             <p className="text-center text-sm text-zinc-400 py-10">Buscando...</p>

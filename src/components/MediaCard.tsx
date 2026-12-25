@@ -101,7 +101,7 @@ export function MediaCard({
             onPlay(item, mediaType, historyEntry);
           }}
           aria-label={`Reproducir ${title}`}
-          className="absolute inset-0 m-auto w-11 h-11 rounded-full bg-white/90 hover:bg-white text-black flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity shadow-xl"
+          className="absolute inset-0 m-auto w-11 h-11 rounded-full bg-white/95 hover:bg-white text-black flex items-center justify-center opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100 transition-opacity shadow-xl"
         >
           <Play className="w-5 h-5 fill-current ml-0.5" />
         </button>

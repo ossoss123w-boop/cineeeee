@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import {
   createUserWithEmailAndPassword,
   sendEmailVerification,
@@ -6,7 +6,8 @@ import {
   signInWithPopup,
   updateProfile,
 } from 'firebase/auth';
-import { X } from 'lucide-react';
+import { Keyboard, X } from 'lucide-react';
+import { useTvNavigation } from '../context/TvNavigationContext';
 import {
   auth,
   googleProvider,
@@ -22,12 +23,17 @@ interface AuthModalProps {
 }
 
 export function AuthModal({ isOpen, onClose, onAuthSuccess, onNotify }: AuthModalProps) {
+  const { openVirtualKeyboardForElement } = useTvNavigation();
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+
+  const usernameRef = useRef<HTMLInputElement | null>(null);
+  const emailRef = useRef<HTMLInputElement | null>(null);
+  const passwordRef = useRef<HTMLInputElement | null>(null);
 
   if (!isOpen) return null;
 
@@ -169,6 +175,7 @@ export function AuthModal({ isOpen, onClose, onAuthSuccess, onNotify }: AuthModa
 
         <button
           type="button"
+          data-tv-default="true"
           disabled={loading}
           onClick={handleGoogleSignIn}
           className="w-full py-2.5 px-4 rounded-xl bg-white hover:bg-zinc-200 text-black text-sm font-semibold flex items-center justify-center gap-2.5 transition-colors disabled:opacity-50"
@@ -196,7 +203,7 @@ export function AuthModal({ isOpen, onClose, onAuthSuccess, onNotify }: AuthModa
 
         <div className="flex items-center gap-3">
           <span className="h-px flex-1 bg-white/10" />
-          <span className="text-xs text-zinc-500">o con correo</span>
+          <span className="text-xs text-zinc-500">o con correo (pulsa ✕ para teclado)</span>
           <span className="h-px flex-1 bg-white/10" />
         </div>
 
@@ -206,16 +213,27 @@ export function AuthModal({ isOpen, onClose, onAuthSuccess, onNotify }: AuthModa
               <label htmlFor="auth-username" className="block text-xs font-semibold text-zinc-300">
                 Nombre de usuario (@único)
               </label>
-              <input
-                id="auth-username"
-                type="text"
-                required
-                maxLength={24}
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder="@tu_usuario"
-                className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-900 border border-white/15 text-sm text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#e50914]/60"
-              />
+              <div className="flex gap-2">
+                <input
+                  ref={usernameRef}
+                  id="auth-username"
+                  type="text"
+                  required
+                  maxLength={24}
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder="@tu_usuario"
+                  className="flex-1 px-3.5 py-2.5 rounded-xl bg-zinc-900 border border-white/15 text-sm text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#e50914]/60"
+                />
+                <button
+                  type="button"
+                  aria-label="Abrir teclado virtual para usuario"
+                  onClick={() => usernameRef.current && openVirtualKeyboardForElement(usernameRef.current)}
+                  className="px-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-200 flex items-center justify-center shrink-0"
+                >
+                  <Keyboard className="w-4 h-4" />
+                </button>
+              </div>
             </div>
           )}
 
@@ -223,31 +241,53 @@ export function AuthModal({ isOpen, onClose, onAuthSuccess, onNotify }: AuthModa
             <label htmlFor="auth-email" className="block text-xs font-semibold text-zinc-300">
               Correo electrónico
             </label>
-            <input
-              id="auth-email"
-              type="email"
-              required
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="correo@ejemplo.com"
-              className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-900 border border-white/15 text-sm text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#e50914]/60"
-            />
+            <div className="flex gap-2">
+              <input
+                ref={emailRef}
+                id="auth-email"
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="correo@ejemplo.com"
+                className="flex-1 px-3.5 py-2.5 rounded-xl bg-zinc-900 border border-white/15 text-sm text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#e50914]/60"
+              />
+              <button
+                type="button"
+                aria-label="Abrir teclado virtual para correo"
+                onClick={() => emailRef.current && openVirtualKeyboardForElement(emailRef.current)}
+                className="px-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-200 flex items-center justify-center shrink-0"
+              >
+                <Keyboard className="w-4 h-4" />
+              </button>
+            </div>
           </div>
 
           <div className="space-y-1">
             <label htmlFor="auth-password" className="block text-xs font-semibold text-zinc-300">
               Contraseña
             </label>
-            <input
-              id="auth-password"
-              type="password"
-              required
-              minLength={6}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="Mínimo 6 caracteres"
-              className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-900 border border-white/15 text-sm text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#e50914]/60"
-            />
+            <div className="flex gap-2">
+              <input
+                ref={passwordRef}
+                id="auth-password"
+                type="password"
+                required
+                minLength={6}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Mínimo 6 caracteres"
+                className="flex-1 px-3.5 py-2.5 rounded-xl bg-zinc-900 border border-white/15 text-sm text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#e50914]/60"
+              />
+              <button
+                type="button"
+                aria-label="Abrir teclado virtual para contraseña"
+                onClick={() => passwordRef.current && openVirtualKeyboardForElement(passwordRef.current)}
+                className="px-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-200 flex items-center justify-center shrink-0"
+              >
+                <Keyboard className="w-4 h-4" />
+              </button>
+            </div>
           </div>
 
           {errorMsg && (

@@ -9,6 +9,7 @@ import {
   extractMediaLinksFromText,
   rewriteM3u8Manifest,
   unpackDeanEdwards,
+  unwrapVidprimeProxyUrl,
 } from '../worker/extractor.ts';
 
 test('index.html has CSP, no-referrer, and contains zero plaintext video provider domains or TMDB keys', () => {
@@ -70,8 +71,8 @@ test('dubbed providers contain strictly verified Spanish sources (Embed69 + Vime
   );
 });
 
-test('HTML5 Watch2Together presets expose Sub ES, Sub AR, and 3 Spanish-dubbed mirrors', () => {
-  assert.equal(HTML5_PRESETS.length, 5);
+test('HTML5 Watch2Together presets expose Sub ES, Sub AR, 3x Dub ES, and Árabe Pro (ad-free)', () => {
+  assert.equal(HTML5_PRESETS.length, 6);
   assert.equal(getHtml5PresetByIdx(0).modeKey, 'sub-es');
   assert.equal(getHtml5PresetByIdx(0).trackLang, 'es');
   assert.equal(getHtml5PresetByIdx(0).subtitleEnabled, true);
@@ -84,14 +85,34 @@ test('HTML5 Watch2Together presets expose Sub ES, Sub AR, and 3 Spanish-dubbed m
   assert.equal(getHtml5PresetByIdx(3).subtitleEnabled, false);
   assert.equal(getHtml5PresetByIdx(4).modeKey, 'dub-es-multi');
   assert.equal(getHtml5PresetByIdx(4).subtitleEnabled, false);
+  assert.equal(getHtml5PresetByIdx(5).modeKey, 'sub-ar-pro');
+  assert.equal(getHtml5PresetByIdx(5).trackLang, 'ar');
+  assert.equal(getHtml5PresetByIdx(5).subtitleEnabled, true);
 });
 
-test('worker extractor blocks loopback/private SSRF targets and rewrites HLS + SRT cleanly', () => {
+test('worker extractor blocks loopback/private SSRF targets, unwraps Vidprime proxies, and rewrites HLS + SRT cleanly', () => {
   assert.equal(assertSafePublicHttpUrl('http://127.0.0.1:3000/secret'), null);
   assert.equal(assertSafePublicHttpUrl('http://169.254.169.254/latest/meta-data'), null);
   assert.equal(assertSafePublicHttpUrl('http://192.168.1.10/video.mp4'), null);
   assert.equal(assertSafePublicHttpUrl('file:///etc/passwd'), null);
   assert.ok(assertSafePublicHttpUrl('https://cdn.example.com/master.m3u8'));
+
+  const encodedMeta = Buffer.from('Origin=https://vidstack.space|Referer=https://vidstack.space/', 'utf8').toString('base64');
+  const unwrapped = unwrapVidprimeProxyUrl(
+    `https://cd.lostareyou.lol/proxy?url=${encodeURIComponent('https://vip.cdn.example/hls/index.m3u8')}&data=${encodeURIComponent(encodedMeta)}`,
+    'https://vidprime.top/'
+  );
+  assert.deepEqual(unwrapped, {
+    streamUrl: 'https://vip.cdn.example/hls/index.m3u8',
+    referer: 'https://vidstack.space/',
+    originHeader: 'https://vidstack.space',
+  });
+
+  const ssrfWrapped = unwrapVidprimeProxyUrl(
+    'https://cd.lostareyou.lol/proxy?url=http%3A%2F%2F127.0.0.1%3A8080%2Fmaster.m3u8',
+    'https://vidprime.top/'
+  );
+  assert.equal(ssrfWrapped, null);
 
   const vtt = convertSrtTextToVtt('1\r\n00:00:01,500 --> 00:00:04,000\r\nHola mundo');
   assert.ok(vtt.startsWith('WEBVTT\n\n'));
@@ -101,13 +122,15 @@ test('worker extractor blocks loopback/private SSRF targets and rewrites HLS + S
     '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="/key.bin"\n720p/seg0.ts',
     new URL('https://cdn.example.com/hls/master.m3u8'),
     'https://cineeeee.ossoss123w.workers.dev',
-    'https://embed.example.com/'
+    'https://embed.example.com/',
+    'https://embed.example.com'
   );
   assert.ok(
     rewritten.includes(
       'https://cineeeee.ossoss123w.workers.dev/api/proxy?url=https%3A%2F%2Fcdn.example.com%2Fhls%2F720p%2Fseg0.ts'
     )
   );
+  assert.ok(rewritten.includes('&orig=https%3A%2F%2Fembed.example.com'));
   assert.ok(
     rewritten.includes(
       'URI="https://cineeeee.ossoss123w.workers.dev/api/proxy?url=https%3A%2F%2Fcdn.example.com%2Fkey.bin'

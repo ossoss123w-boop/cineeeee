@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import { AuthModal } from './components/AuthModal';
 import { CatalogView } from './components/CatalogView';
+import { ControllerHudBar } from './components/ControllerHudBar';
 import { DetailModal } from './components/DetailModal';
 import { EmailVerificationBanner } from './components/EmailVerificationBanner';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -11,7 +12,13 @@ import { IntroOverlay } from './components/IntroOverlay';
 import { Navbar } from './components/Navbar';
 import { PlayerModal } from './components/PlayerModal';
 import { SearchModal } from './components/SearchModal';
+import { VirtualKeyboardModal } from './components/VirtualKeyboardModal';
 import { WatchLobbyModal } from './components/WatchLobbyModal';
+import {
+  TV_PLAYER_ACTION_EVENT,
+  useTvNavigation,
+  type TvPlayerActionDetail,
+} from './context/TvNavigationContext';
 import {
   HTML5_PRESETS,
   PROVEEDOR_DEFECTO,
@@ -486,6 +493,8 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [heroItems.length]);
 
+  const { setBackHandler } = useTvNavigation();
+
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -510,6 +519,67 @@ export default function App() {
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [playerTarget, activeWatchRoomId, activeView, authOpen, detailTarget, searchOpen, watchLobbyOpen]);
+
+  // Register unified PS4 Circle / Smart TV Back handler across the entire app
+  useEffect(() => {
+    setBackHandler(() => {
+      const intro = document.getElementById('intro-overlay');
+      if (intro) {
+        intro.click();
+        return true;
+      }
+      if (authOpen) {
+        setAuthOpen(false);
+        return true;
+      }
+      if (detailTarget) {
+        setDetailTarget(null);
+        return true;
+      }
+      if (watchLobbyOpen) {
+        setWatchLobbyOpen(false);
+        return true;
+      }
+      if (searchOpen) {
+        setSearchOpen(false);
+        return true;
+      }
+      if (playerTarget || activeWatchRoomId) {
+        setPlayerTarget(null);
+        setActiveWatchRoomId(null);
+        pushAppUrl(buildViewPath(activeView));
+        return true;
+      }
+      if (activeView !== 'home') {
+        navigateTo('home');
+        return true;
+      }
+      return false;
+    });
+    return () => setBackHandler(null);
+  }, [
+    setBackHandler,
+    authOpen,
+    detailTarget,
+    watchLobbyOpen,
+    searchOpen,
+    playerTarget,
+    activeWatchRoomId,
+    activeView,
+    navigateTo,
+  ]);
+
+  // Handle PS4 Square button outside player -> open Search Modal
+  useEffect(() => {
+    const onTvAction = (evt: Event) => {
+      const detail = (evt as CustomEvent<TvPlayerActionDetail>).detail;
+      if (detail?.action === 'openSearch' && !playerTarget && !activeWatchRoomId && !authOpen) {
+        setSearchOpen(true);
+      }
+    };
+    window.addEventListener(TV_PLAYER_ACTION_EVENT, onTvAction);
+    return () => window.removeEventListener(TV_PLAYER_ACTION_EVENT, onTvAction);
+  }, [playerTarget, activeWatchRoomId, authOpen]);
 
   // Collection helpers
   const isFavorite = useCallback(
@@ -1102,6 +1172,9 @@ export default function App() {
             onNotify={notify}
           />
         )}
+
+        <VirtualKeyboardModal />
+        <ControllerHudBar />
 
         {/* Toast */}
         {toast && (

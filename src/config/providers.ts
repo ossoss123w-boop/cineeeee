@@ -103,6 +103,19 @@ export const HTML5_PRESETS: Html5PresetConfig[] = [
     qualityBadge: 'Máx. calidad (4K/1080p)',
     description: 'Tercer espejo español real (VidHide / StreamWish / VOE) sin idiomas ajenos.',
   },
+  {
+    id: 'html5-sub-ar-pro',
+    serverIdx: 5,
+    modeKey: 'sub-ar-pro',
+    nombre: 'HTML5 · Árabe Pro (Sin Anuncios)',
+    shortLabel: 'HTML5 #6 · Árabe Pro',
+    langTag: 'SUB AR · 4K/HD',
+    trackLang: 'ar',
+    trackLabel: 'العربية (Árabe)',
+    subtitleEnabled: true,
+    qualityBadge: 'Máx. calidad (4K/1080p)',
+    description: 'Extracción multi-fuente directa sin anuncios en máxima calidad con subtítulos árabes.',
+  },
 ];
 
 export function getHtml5PresetByIdx(idx: number): Html5PresetConfig {

@@ -190,7 +190,13 @@ export interface ProviderConfig {
   ) => string;
 }
 
-export type Html5ModeKey = 'sub-es' | 'sub-ar' | 'dub-es' | 'dub-es-alt' | 'dub-es-multi';
+export type Html5ModeKey =
+  | 'sub-es'
+  | 'sub-ar'
+  | 'sub-ar-pro'
+  | 'dub-es'
+  | 'dub-es-alt'
+  | 'dub-es-multi';
 
 export interface Html5MirrorOption {
   id: string;
@@ -214,10 +220,11 @@ export interface Html5PresetConfig {
   id:
     | 'html5-sub-es'
     | 'html5-sub-ar'
+    | 'html5-sub-ar-pro'
     | 'html5-dub-es'
     | 'html5-dub-es-alt'
     | 'html5-dub-es-multi';
-  serverIdx: 0 | 1 | 2 | 3 | 4;
+  serverIdx: 0 | 1 | 2 | 3 | 4 | 5;
   modeKey: Html5ModeKey;
   nombre: string;
   shortLabel: string;

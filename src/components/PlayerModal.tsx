@@ -8,10 +8,13 @@ import {
   ChevronDown,
   Copy,
   Film,
+  Keyboard,
   Link2,
   Loader2,
+  Maximize2,
   Mic,
   MicOff,
+  Minimize2,
   Pause,
   Play,
   RefreshCw,
@@ -23,6 +26,11 @@ import {
   Users,
   Volume2,
 } from 'lucide-react';
+import {
+  TV_PLAYER_ACTION_EVENT,
+  useTvNavigation,
+  type TvPlayerActionDetail,
+} from '../context/TvNavigationContext';
 import {
   HTML5_PRESETS,
   PROVEEDORES,
@@ -138,6 +146,10 @@ function isHlsStream(url: string): boolean {
 
 function isDubPreset(mode: string): boolean {
   return mode.startsWith('dub-es');
+}
+
+function isArabicPresetMode(mode: string): boolean {
+  return mode === 'sub-ar' || mode === 'sub-ar-pro';
 }
 
 function getDefaultFallbackProviderId(mode: string, hasImdb: boolean): string {
@@ -270,11 +282,49 @@ export function PlayerModal({
   const [micActive, setMicActive] = useState(false);
   const [peerId, setPeerId] = useState('');
 
-  // Refs for <video>, HLS, loop prevention & sync state
+  // Refs for <video>, HLS, stage fullscreen, virtual keyboard inputs & sync state
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const serversSectionRef = useRef<HTMLDivElement | null>(null);
+  const directUrlInputRef = useRef<HTMLInputElement | null>(null);
+  const subtitleUrlInputRef = useRef<HTMLInputElement | null>(null);
+  const roomChatInputRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   const trackBlobUrlRef = useRef<string | null>(null);
   const roomChatEndRef = useRef<HTMLDivElement | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  const { setIsPlayerOpen, openVirtualKeyboardForElement } = useTvNavigation();
+
+  useEffect(() => {
+    setIsPlayerOpen(isOpen);
+    return () => setIsPlayerOpen(false);
+  }, [isOpen, setIsPlayerOpen]);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const toggleStageFullscreen = useCallback(() => {
+    const stageEl = stageRef.current;
+    if (!stageEl) return;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+      return;
+    }
+    if (typeof stageEl.requestFullscreen === 'function') {
+      void stageEl.requestFullscreen().catch(() => {});
+      return;
+    }
+    const vid = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
+    if (vid && typeof vid.webkitEnterFullscreen === 'function') {
+      vid.webkitEnterFullscreen();
+    }
+  }, []);
 
   const ignoreLocalEventsUntilMsRef = useRef<number>(0);
   const syncSeqRef = useRef<number>(1);
@@ -1161,26 +1211,55 @@ export function PlayerModal({
     [serverGroup, activeDirectUrl, displayClockSec, handleSeekAbsolute]
   );
 
-  // Hotkeys: Space (Play/Pause), Left (-5s), Right (+5s)
+  // Hotkeys & PS4/TV Controller Player Actions
   useEffect(() => {
     if (!isOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      const tag = (document.activeElement?.tagName || '').toLowerCase();
-      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
-      if (e.key === ' ') {
+      const active = document.activeElement as HTMLElement | null;
+      const tag = (active?.tagName || '').toLowerCase();
+      const inputType = active instanceof HTMLInputElement ? active.type.toLowerCase() : '';
+      if (tag === 'input' && inputType !== 'range') return;
+      if (tag === 'textarea' || tag === 'select') return;
+
+      // Spacebar toggles play/pause only when not activating a focused button/link
+      if (e.key === ' ' && tag !== 'button' && tag !== 'a') {
         e.preventDefault();
         handleTogglePlayPause();
-      } else if (e.key === 'ArrowLeft') {
+      } else if ((tag === 'video' || (tag === 'input' && inputType === 'range')) && e.key === 'ArrowLeft') {
         e.preventDefault();
         handleSeekDelta(-5);
-      } else if (e.key === 'ArrowRight') {
+      } else if ((tag === 'video' || (tag === 'input' && inputType === 'range')) && e.key === 'ArrowRight') {
         e.preventDefault();
         handleSeekDelta(5);
       }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [isOpen, handleTogglePlayPause, handleSeekDelta]);
+
+    const onTvPlayerAction = (evt: Event) => {
+      const detail = (evt as CustomEvent<TvPlayerActionDetail>).detail;
+      if (!detail) return;
+      if (detail.action === 'togglePlay') {
+        handleTogglePlayPause();
+      } else if (detail.action === 'seekDelta') {
+        handleSeekDelta(detail.delta);
+      } else if (detail.action === 'toggleFullscreen') {
+        toggleStageFullscreen();
+      } else if (detail.action === 'focusServers') {
+        const container = serversSectionRef.current;
+        if (container) {
+          container.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          const firstBtn = container.querySelector<HTMLButtonElement>('button:not([disabled])');
+          firstBtn?.focus({ preventScroll: true });
+        }
+      }
+    };
+    window.addEventListener(TV_PLAYER_ACTION_EVENT, onTvPlayerAction);
+
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener(TV_PLAYER_ACTION_EVENT, onTvPlayerAction);
+    };
+  }, [isOpen, handleTogglePlayPause, handleSeekDelta, toggleStageFullscreen]);
 
   // Extract stream + ES/AR subtitle via Cloudflare Worker /api/html5 with seamless Embed fallback
   const extractHtml5Preset = useCallback(
@@ -1292,7 +1371,7 @@ export function PlayerModal({
             targetEp,
             imdbId
           );
-          if (preset.modeKey === 'sub-ar' && loc.provider.id === 'vidsrc-sh') {
+          if (isArabicPresetMode(preset.modeKey) && loc.provider.id === 'vidsrc-sh') {
             setEmbedSubLangOverride('ar');
             fallbackUrl = fallbackUrl.replace('ds_lang=es', 'ds_lang=ar');
           } else {
@@ -1434,7 +1513,7 @@ export function PlayerModal({
     setServerGroup('direct');
     setServerIdx(preset.serverIdx);
     setAutoFallbackNotice('');
-    setEmbedSubLangOverride(preset.modeKey === 'sub-ar' ? 'ar' : '');
+    setEmbedSubLangOverride(isArabicPresetMode(preset.modeKey) ? 'ar' : '');
     failedMirrorUrlsRef.current.clear();
     resumeAppliedRef.current = false;
 
@@ -1759,6 +1838,19 @@ export function PlayerModal({
               <span>Última acción: {lastSyncActor}</span>
             </span>
           )}
+          <button
+            type="button"
+            onClick={toggleStageFullscreen}
+            title="Pantalla completa (Triángulo △ en PS4)"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-xs font-semibold transition-colors whitespace-nowrap"
+          >
+            {isFullscreen ? (
+              <Minimize2 className="w-3.5 h-3.5" />
+            ) : (
+              <Maximize2 className="w-3.5 h-3.5" />
+            )}
+            <span className="hidden sm:inline">{isFullscreen ? 'Salir' : 'Pantalla'}</span>
+          </button>
           {!roomId ? (
             <>
               <button
@@ -1812,8 +1904,11 @@ export function PlayerModal({
       {/* Main Content: Video Stage + Optional Watch2Together Side Panel */}
       <div className={`flex-1 grid ${isWatchRoom ? 'grid-cols-1 lg:grid-cols-12' : 'grid-cols-1'}`}>
         <div className={`${isWatchRoom ? 'lg:col-span-9' : ''} flex flex-col`}>
-          {/* Player Stage */}
-          <div className="relative w-full bg-black h-[46vh] min-h-[270px] sm:h-[58vh] lg:h-[62vh]">
+          {/* Player Stage (Fullscreen target for both HTML5 and Embed iframes) */}
+          <div
+            ref={stageRef}
+            className="relative w-full bg-black h-[46vh] min-h-[270px] sm:h-[58vh] lg:h-[62vh]"
+          >
             {roomFull ? (
               <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center space-y-3 bg-[#0e0f17]">
                 <Users className="w-10 h-10 text-[#e50914]" />
@@ -2043,6 +2138,7 @@ export function PlayerModal({
               <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
                 <button
                   type="button"
+                  data-tv-default="true"
                   onClick={handleTogglePlayPause}
                   className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-white hover:bg-zinc-200 text-black text-xs font-bold transition-colors whitespace-nowrap"
                 >
@@ -2164,26 +2260,30 @@ export function PlayerModal({
             />
           </div>
 
-          {/* 3 Dedicated HTML5 Synced Servers + Embed Fallback Panel */}
+          {/* 6 Dedicated HTML5 Synced Servers + Embed Fallback Panel */}
           <div className="bg-[#0c0d14] border-t border-white/10 px-4 sm:px-6 py-4 space-y-4">
-            {/* 3 HTML5 Watch2Together Servers */}
-            <div className="rounded-2xl border border-[#e50914]/35 bg-gradient-to-br from-[#17121c] to-[#11131d] p-3.5 space-y-3">
+            {/* 6 HTML5 Watch2Together Servers */}
+            <div
+              ref={serversSectionRef}
+              className="rounded-2xl border border-[#e50914]/35 bg-gradient-to-br from-[#17121c] to-[#11131d] p-3.5 space-y-3"
+            >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Captions className="w-4 h-4 text-[#e50914]" />
                   <h3 className="text-xs sm:text-sm font-bold text-white">
-                    5 Reproductores HTML5 Sincronizados · Máxima Calidad
+                    6 Reproductores HTML5 Sincronizados · Máxima Calidad
                   </h3>
                 </div>
                 <span className="text-[11px] text-emerald-300 font-medium">
-                  Play / Pausa / +5s exactos para hasta 10 personas
+                  Sin anuncios · Play / Pausa / +5s exactos hasta 10 personas
                 </span>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-2">
                 {HTML5_PRESETS.map((preset) => {
                   const isActive =
                     serverGroup === 'direct' && serverIdx === preset.serverIdx;
+                  const isArabicPro = preset.modeKey === 'sub-ar-pro';
                   return (
                     <button
                       key={preset.id}
@@ -2192,14 +2292,20 @@ export function PlayerModal({
                       className={`text-left p-3 rounded-xl border transition-all ${
                         isActive
                           ? 'bg-[#e50914] border-red-400 text-white shadow-lg shadow-red-950/40'
-                          : 'bg-[#171a26] hover:bg-[#1e2233] border-white/10 text-zinc-200'
+                          : isArabicPro
+                            ? 'bg-[#121f22] hover:bg-[#18292d] border-emerald-400/35 text-zinc-100'
+                            : 'bg-[#171a26] hover:bg-[#1e2233] border-white/10 text-zinc-200'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-bold">{preset.shortLabel}</span>
                         <span
                           className={`text-[10px] font-mono-nums px-1.5 py-0.5 rounded shrink-0 ${
-                            isActive ? 'bg-black/30 text-white' : 'bg-black/40 text-zinc-300'
+                            isActive
+                              ? 'bg-black/30 text-white'
+                              : isArabicPro
+                                ? 'bg-emerald-500/20 text-emerald-200'
+                                : 'bg-black/40 text-zinc-300'
                           }`}
                         >
                           {preset.langTag}
@@ -2280,27 +2386,61 @@ export function PlayerModal({
                     onSubmit={handleLoadDirectVideo}
                     className="grid grid-cols-1 md:grid-cols-12 gap-2 pt-2.5"
                   >
-                    <input
-                      type="url"
-                      value={directUrlInput}
-                      onChange={(e) => setDirectUrlInput(e.target.value)}
-                      placeholder="URL del vídeo HTML5 (.mp4, .m3u8 HLS o .webm)..."
+                    <div
                       className={`${
                         activeHtml5Preset.subtitleEnabled ? 'md:col-span-6' : 'md:col-span-9'
-                      } px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/15 text-xs text-white placeholder-zinc-500 focus:outline-none focus:ring-1 focus:ring-white/30`}
-                    />
-                    {activeHtml5Preset.subtitleEnabled && (
+                      } flex items-center gap-1.5`}
+                    >
                       <input
+                        ref={directUrlInputRef}
                         type="url"
-                        value={subtitleUrlInput}
-                        onChange={(e) => setSubtitleUrlInput(e.target.value)}
-                        placeholder={
-                          activeHtml5Preset.modeKey === 'sub-ar'
-                            ? 'URL subtítulos Árabe (.vtt / .srt) opcional...'
-                            : 'URL subtítulos Español (.vtt / .srt) opcional...'
-                        }
-                        className="md:col-span-4 px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/15 text-xs text-white placeholder-zinc-500 focus:outline-none focus:ring-1 focus:ring-white/30"
+                        aria-label="URL del vídeo HTML5"
+                        value={directUrlInput}
+                        onChange={(e) => setDirectUrlInput(e.target.value)}
+                        placeholder="URL del vídeo HTML5 (.mp4, .m3u8 HLS o .webm)..."
+                        className="flex-1 min-w-0 px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/15 text-xs text-white placeholder-zinc-500 focus:outline-none focus:ring-1 focus:ring-white/30"
                       />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          directUrlInputRef.current &&
+                          openVirtualKeyboardForElement(directUrlInputRef.current)
+                        }
+                        aria-label="Teclado en pantalla para URL del vídeo"
+                        title="Teclado en pantalla"
+                        className="w-9 h-9 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-200 flex items-center justify-center shrink-0"
+                      >
+                        <Keyboard className="w-4 h-4" />
+                      </button>
+                    </div>
+                    {activeHtml5Preset.subtitleEnabled && (
+                      <div className="md:col-span-4 flex items-center gap-1.5">
+                        <input
+                          ref={subtitleUrlInputRef}
+                          type="url"
+                          aria-label="URL subtítulos personalizados"
+                          value={subtitleUrlInput}
+                          onChange={(e) => setSubtitleUrlInput(e.target.value)}
+                          placeholder={
+                            isArabicPresetMode(activeHtml5Preset.modeKey)
+                              ? 'URL subtítulos Árabe (.vtt / .srt) opcional...'
+                              : 'URL subtítulos Español (.vtt / .srt) opcional...'
+                          }
+                          className="flex-1 min-w-0 px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/15 text-xs text-white placeholder-zinc-500 focus:outline-none focus:ring-1 focus:ring-white/30"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            subtitleUrlInputRef.current &&
+                            openVirtualKeyboardForElement(subtitleUrlInputRef.current)
+                          }
+                          aria-label="Teclado en pantalla para URL de subtítulos"
+                          title="Teclado en pantalla"
+                          className="w-9 h-9 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-200 flex items-center justify-center shrink-0"
+                        >
+                          <Keyboard className="w-4 h-4" />
+                        </button>
+                      </div>
                     )}
                     <button
                       type="submit"
@@ -2550,16 +2690,30 @@ export function PlayerModal({
 
             <form
               onSubmit={handleSendRoomChat}
-              className="p-3 border-t border-white/10 flex items-center gap-2"
+              className="p-3 border-t border-white/10 flex items-center gap-1.5"
             >
               <input
+                ref={roomChatInputRef}
                 type="text"
+                aria-label="Chat de la sala"
                 maxLength={1000}
                 value={roomChatText}
                 onChange={(e) => setRoomChatText(e.target.value)}
                 placeholder="Chat de la sala..."
-                className="flex-1 px-3 py-2 rounded-xl bg-zinc-900 border border-white/15 text-xs text-white placeholder-zinc-500 focus:outline-none"
+                className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-zinc-900 border border-white/15 text-xs text-white placeholder-zinc-500 focus:outline-none"
               />
+              <button
+                type="button"
+                onClick={() =>
+                  roomChatInputRef.current &&
+                  openVirtualKeyboardForElement(roomChatInputRef.current)
+                }
+                aria-label="Teclado en pantalla para chat de sala"
+                title="Teclado en pantalla"
+                className="w-9 h-9 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-200 flex items-center justify-center shrink-0"
+              >
+                <Keyboard className="w-3.5 h-3.5" />
+              </button>
               <button
                 type="submit"
                 disabled={!roomChatText.trim() || roomFull}

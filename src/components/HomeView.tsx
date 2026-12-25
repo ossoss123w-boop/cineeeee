@@ -244,6 +244,7 @@ export function HomeView({
                 <div className="flex flex-wrap items-center gap-2.5 pt-2">
                   <button
                     type="button"
+                    data-tv-default="true"
                     onClick={() => onPlay(activeHero, heroMediaType, heroHist)}
                     className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-white hover:bg-zinc-200 text-black font-semibold text-sm sm:text-base transition-colors whitespace-nowrap"
                   >

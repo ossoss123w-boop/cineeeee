@@ -1,6 +1,18 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { User } from 'firebase/auth';
-import { Check, MessageSquare, Search, Send, Tv, UserMinus, UserPlus, Users, X } from 'lucide-react';
+import {
+  Check,
+  Keyboard,
+  MessageSquare,
+  Search,
+  Send,
+  Tv,
+  UserMinus,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react';
+import { useTvNavigation } from '../context/TvNavigationContext';
 import {
   checkOrInitPrivateChat,
   removeFriendOrCancelRequest,
@@ -77,6 +89,13 @@ export function FriendsProfileView({
   const [sendingMsg, setSendingMsg] = useState(false);
   const [invitingWatch, setInvitingWatch] = useState(false);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const usernameRef = useRef<HTMLInputElement | null>(null);
+  const displayNameRef = useRef<HTMLInputElement | null>(null);
+  const photoUrlRef = useRef<HTMLInputElement | null>(null);
+  const bioRef = useRef<HTMLTextAreaElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const chatInputRef = useRef<HTMLInputElement | null>(null);
+  const { openVirtualKeyboardForElement } = useTvNavigation();
 
   useEffect(() => {
     if (profile) {
@@ -213,6 +232,7 @@ export function FriendsProfileView({
           </p>
           <button
             type="button"
+            data-tv-default="true"
             onClick={onOpenAuth}
             className="px-6 py-2.5 rounded-xl bg-[#e50914] hover:bg-red-600 text-white text-sm font-semibold transition-colors"
           >
@@ -412,60 +432,108 @@ export function FriendsProfileView({
               <label htmlFor="profile-username" className="block text-xs font-semibold text-zinc-300">
                 Usuario único (@username)
               </label>
-              <input
-                id="profile-username"
-                type="text"
-                required
-                maxLength={24}
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                className="w-full px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/15 text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#e50914]/50"
-              />
+              <div className="flex items-center gap-1.5">
+                <input
+                  ref={usernameRef}
+                  id="profile-username"
+                  type="text"
+                  required
+                  maxLength={24}
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  className="flex-1 min-w-0 px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/15 text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#e50914]/50"
+                />
+                <button
+                  type="button"
+                  onClick={() => usernameRef.current && openVirtualKeyboardForElement(usernameRef.current)}
+                  aria-label="Teclado en pantalla para usuario"
+                  title="Teclado en pantalla"
+                  className="w-9 h-9 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-200 flex items-center justify-center shrink-0"
+                >
+                  <Keyboard className="w-4 h-4" />
+                </button>
+              </div>
             </div>
 
             <div className="space-y-1">
               <label htmlFor="profile-displayname" className="block text-xs font-semibold text-zinc-300">
                 Nombre visible
               </label>
-              <input
-                id="profile-displayname"
-                type="text"
-                required
-                maxLength={50}
-                value={displayName}
-                onChange={(e) => setDisplayName(e.target.value)}
-                className="w-full px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/15 text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#e50914]/50"
-              />
+              <div className="flex items-center gap-1.5">
+                <input
+                  ref={displayNameRef}
+                  id="profile-displayname"
+                  type="text"
+                  required
+                  maxLength={50}
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  className="flex-1 min-w-0 px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/15 text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#e50914]/50"
+                />
+                <button
+                  type="button"
+                  onClick={() => displayNameRef.current && openVirtualKeyboardForElement(displayNameRef.current)}
+                  aria-label="Teclado en pantalla para nombre visible"
+                  title="Teclado en pantalla"
+                  className="w-9 h-9 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-200 flex items-center justify-center shrink-0"
+                >
+                  <Keyboard className="w-4 h-4" />
+                </button>
+              </div>
             </div>
 
             <div className="space-y-1">
               <label htmlFor="profile-photourl" className="block text-xs font-semibold text-zinc-300">
                 URL de foto de perfil (opcional)
               </label>
-              <input
-                id="profile-photourl"
-                type="url"
-                maxLength={500}
-                value={photoUrl}
-                onChange={(e) => setPhotoUrl(e.target.value)}
-                placeholder="https://..."
-                className="w-full px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/15 text-sm text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#e50914]/50"
-              />
+              <div className="flex items-center gap-1.5">
+                <input
+                  ref={photoUrlRef}
+                  id="profile-photourl"
+                  type="url"
+                  maxLength={500}
+                  value={photoUrl}
+                  onChange={(e) => setPhotoUrl(e.target.value)}
+                  placeholder="https://..."
+                  className="flex-1 min-w-0 px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/15 text-sm text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#e50914]/50"
+                />
+                <button
+                  type="button"
+                  onClick={() => photoUrlRef.current && openVirtualKeyboardForElement(photoUrlRef.current)}
+                  aria-label="Teclado en pantalla para foto"
+                  title="Teclado en pantalla"
+                  className="w-9 h-9 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-200 flex items-center justify-center shrink-0"
+                >
+                  <Keyboard className="w-4 h-4" />
+                </button>
+              </div>
             </div>
 
             <div className="space-y-1">
               <label htmlFor="profile-bio" className="block text-xs font-semibold text-zinc-300">
                 Bio / estado
               </label>
-              <textarea
-                id="profile-bio"
-                rows={3}
-                maxLength={240}
-                value={bio}
-                onChange={(e) => setBio(e.target.value)}
-                placeholder="¿Qué película o serie estás viendo hoy?"
-                className="w-full px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/15 text-sm text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#e50914]/50 resize-none"
-              />
+              <div className="flex items-start gap-1.5">
+                <textarea
+                  ref={bioRef}
+                  id="profile-bio"
+                  rows={3}
+                  maxLength={240}
+                  value={bio}
+                  onChange={(e) => setBio(e.target.value)}
+                  placeholder="¿Qué película o serie estás viendo hoy?"
+                  className="flex-1 min-w-0 px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/15 text-sm text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#e50914]/50 resize-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => bioRef.current && openVirtualKeyboardForElement(bioRef.current)}
+                  aria-label="Teclado en pantalla para bio"
+                  title="Teclado en pantalla"
+                  className="w-9 h-9 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-200 flex items-center justify-center shrink-0"
+                >
+                  <Keyboard className="w-4 h-4" />
+                </button>
+              </div>
             </div>
 
             <button
@@ -548,15 +616,29 @@ export function FriendsProfileView({
             <p className="text-xs text-zinc-400">Busca por @usuario o nombre visible (hasta 20 perfiles).</p>
           </div>
 
-          <div className="relative">
-            <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              placeholder="Buscar @usuario o nombre..."
-              className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-zinc-900 border border-white/15 text-sm text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-white/25"
-            />
+          <div className="flex items-center gap-1.5">
+            <div className="relative flex-1 min-w-0">
+              <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <input
+                ref={searchInputRef}
+                type="text"
+                data-tv-default="true"
+                aria-label="Buscar usuario"
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                placeholder="Buscar @usuario o nombre..."
+                className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-zinc-900 border border-white/15 text-sm text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-white/25"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => searchInputRef.current && openVirtualKeyboardForElement(searchInputRef.current)}
+              aria-label="Teclado en pantalla para buscar personas"
+              title="Teclado en pantalla"
+              className="w-10 h-10 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-200 flex items-center justify-center shrink-0"
+            >
+              <Keyboard className="w-4 h-4" />
+            </button>
           </div>
 
           {/* Accepted Friends Quick List */}
@@ -805,13 +887,24 @@ export function FriendsProfileView({
 
               <form onSubmit={handleSendChat} className="p-3 border-t border-white/10 flex items-center gap-2 bg-zinc-900/50">
                 <input
+                  ref={chatInputRef}
                   type="text"
+                  aria-label="Mensaje privado"
                   maxLength={1000}
                   value={chatInput}
                   onChange={(e) => setChatInput(e.target.value)}
                   placeholder="Escribe un mensaje..."
-                  className="flex-1 px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/15 text-sm text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#e50914]/50"
+                  className="flex-1 min-w-0 px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/15 text-sm text-white placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#e50914]/50"
                 />
+                <button
+                  type="button"
+                  onClick={() => chatInputRef.current && openVirtualKeyboardForElement(chatInputRef.current)}
+                  aria-label="Teclado en pantalla para chat privado"
+                  title="Teclado en pantalla"
+                  className="w-10 h-10 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-200 flex items-center justify-center shrink-0"
+                >
+                  <Keyboard className="w-4 h-4" />
+                </button>
                 <button
                   type="submit"
                   disabled={sendingMsg || !chatInput.trim() || !activeChatId}
