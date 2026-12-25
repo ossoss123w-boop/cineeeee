@@ -139,7 +139,7 @@ function isPrivateOrLoopbackHost(hostname: string): boolean {
 
 export function assertSafePublicHttpUrl(raw: string): URL | null {
   const trimmed = (raw || '').trim();
-  if (!trimmed || trimmed.length > 2000) return null;
+  if (!trimmed || trimmed.length > 4000) return null;
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
@@ -666,7 +666,7 @@ async function extractFromVidprimeApi(
       : `${base}/api/vidora/v1/movie/${tmdbId}`;
 
   const fetchSourceJson = async (srcKey: string) => {
-    const res = await fetchWithTimeout(`${endpointBase}?source=${srcKey}`, 4500, {
+    const res = await fetchWithTimeout(`${endpointBase}?source=${srcKey}`, 8000, {
       Referer: `${base}/`,
       Accept: 'application/json',
       'x-player-key': VIDORA_PLAYER_KEY,
@@ -723,7 +723,7 @@ async function extractFromVidprimeApi(
         verifyHeaders.Origin = unwrapped.originHeader;
       }
 
-      const verifyRes = await fetchWithTimeout(unwrapped.streamUrl, 3600, verifyHeaders);
+      const verifyRes = await fetchWithTimeout(unwrapped.streamUrl, 6000, verifyHeaders);
       if (!verifyRes || !verifyRes.ok) return;
       const head = await verifyRes.text();
       if (!head.includes('#EXTM3U')) return;
@@ -1289,7 +1289,7 @@ async function handleHtml5Extract(url: URL, env: ExtractorEnv): Promise<Response
     const refPart = `&ref=${encodeURIComponent(hit.referer)}`;
     const origPart = hit.originHeader ? `&orig=${encodeURIComponent(hit.originHeader)}` : '';
     const proxied = `${origin}/api/proxy?url=${encodeURIComponent(hit.streamUrl)}${refPart}${origPart}`;
-    return proxied.length <= 1650 ? proxied : hit.streamUrl;
+    return proxied.length <= 3200 ? proxied : hit.streamUrl;
   };
 
   const toProxiedSubUrl = (rawSub: string): string => {
@@ -1339,14 +1339,16 @@ async function handleHtml5Extract(url: URL, env: ExtractorEnv): Promise<Response
     };
   }
 
-  if (MEMORY_CACHE.size >= CACHE_MAX_ENTRIES) {
-    const firstKey = MEMORY_CACHE.keys().next().value;
-    if (firstKey) MEMORY_CACHE.delete(firstKey);
+  if (payload.status === 'ready') {
+    if (MEMORY_CACHE.size >= CACHE_MAX_ENTRIES) {
+      const firstKey = MEMORY_CACHE.keys().next().value;
+      if (firstKey) MEMORY_CACHE.delete(firstKey);
+    }
+    MEMORY_CACHE.set(cacheKey, {
+      expiresAt: Date.now() + CACHE_TTL_MS,
+      payload,
+    });
   }
-  MEMORY_CACHE.set(cacheKey, {
-    expiresAt: Date.now() + (payload.status === 'ready' ? CACHE_TTL_MS : 60_000),
-    payload,
-  });
 
   return jsonResponse(payload, 200);
 }
@@ -1479,7 +1481,24 @@ async function handleMediaProxy(request: Request, url: URL): Promise<Response> {
     ctype.includes('mpegurl') ||
     ctype.includes('x-mpegurl');
 
-  if (isPlaylist || ctype.includes('text/plain')) {
+  if (request.method === 'HEAD') {
+    const headHeaders = new Headers(CORS_HEADERS);
+    headHeaders.set(
+      'Content-Type',
+      isPlaylist
+        ? 'application/vnd.apple.mpegurl'
+        : ctype.includes('text/html') || ctype.includes('text/plain')
+          ? 'video/mp2t'
+          : upstream.headers.get('content-type') || 'video/mp2t'
+    );
+    const acceptRanges = upstream.headers.get('accept-ranges');
+    const contentLength = upstream.headers.get('content-length');
+    if (acceptRanges) headHeaders.set('Accept-Ranges', acceptRanges);
+    if (contentLength) headHeaders.set('Content-Length', contentLength);
+    return new Response(null, { status: upstream.status, headers: headHeaders });
+  }
+
+  if (isPlaylist) {
     const manifestText = await upstream.text();
     if (!manifestText.includes('#EXTM3U')) {
       return new Response('Invalid HLS playlist', { status: 415, headers: CORS_HEADERS });
@@ -1502,13 +1521,93 @@ async function handleMediaProxy(request: Request, url: URL): Promise<Response> {
     });
   }
 
-  // Allow only binary/media segments & direct video streams (block raw HTML phishing/pages)
-  if (ctype.includes('text/html') || ctype.includes('application/xhtml')) {
-    return new Response('Unsupported media MIME type', { status: 415, headers: CORS_HEADERS });
+  // Some video CDNs (e.g. Nimbus / Quasar) disguise MPEG-TS binary segments as text/html or text/plain.
+  // Inspect only the first chunk zero-copy to distinguish true HTML error pages from binary video/M3U8.
+  let responseBody: ReadableStream<Uint8Array> | null = upstream.body;
+  let resolvedContentType = upstream.headers.get('content-type') || 'video/mp2t';
+
+  if (
+    responseBody &&
+    (ctype.includes('text/html') ||
+      ctype.includes('application/xhtml') ||
+      ctype.includes('text/plain'))
+  ) {
+    const reader = responseBody.getReader();
+    const firstRead = await reader.read();
+    const firstChunk = firstRead.value;
+    if (!firstChunk || firstChunk.byteLength === 0) {
+      await reader.cancel().catch(() => {});
+      return new Response('Empty media response', { status: 502, headers: CORS_HEADERS });
+    }
+
+    const sampleStr = new TextDecoder().decode(firstChunk.slice(0, Math.min(256, firstChunk.byteLength)));
+    const trimmedSample = sampleStr.trimStart();
+
+    if (trimmedSample.startsWith('#EXTM3U')) {
+      const restChunks: Uint8Array[] = [firstChunk];
+      let totalBytes = firstChunk.byteLength;
+      while (!firstRead.done && totalBytes < 2_000_000) {
+        const next = await reader.read();
+        if (next.done || !next.value) break;
+        restChunks.push(next.value);
+        totalBytes += next.value.byteLength;
+      }
+      await reader.cancel().catch(() => {});
+      const merged = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const c of restChunks) {
+        merged.set(c, offset);
+        offset += c.byteLength;
+      }
+      const manifestText = new TextDecoder().decode(merged);
+      const finalManifestUrl = assertSafePublicHttpUrl(upstream.url || targetUrl.toString()) || targetUrl;
+      const rewritten = rewriteM3u8Manifest(
+        manifestText,
+        finalManifestUrl,
+        url.origin,
+        safeRef ? safeRef.toString() : undefined,
+        safeOrig ? safeOrig.origin : undefined
+      );
+      return new Response(rewritten, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/vnd.apple.mpegurl',
+          'Cache-Control': 'no-cache',
+          ...CORS_HEADERS,
+        },
+      });
+    }
+
+    const isActualHtmlPage = /^(?:<!doctype|<html|<head|<title|<body|<script|<meta)/i.test(
+      trimmedSample
+    );
+    if (isActualHtmlPage) {
+      await reader.cancel().catch(() => {});
+      return new Response('Unsupported media MIME type', { status: 415, headers: CORS_HEADERS });
+    }
+
+    // Valid binary segment disguised as text/html or text/plain (e.g. 0x47 MPEG-TS)
+    resolvedContentType = firstChunk[0] === 0x47 ? 'video/mp2t' : 'application/octet-stream';
+    responseBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(firstChunk);
+      },
+      async pull(controller) {
+        const next = await reader.read();
+        if (next.done) {
+          controller.close();
+        } else if (next.value) {
+          controller.enqueue(next.value);
+        }
+      },
+      async cancel(reason) {
+        await reader.cancel(reason).catch(() => {});
+      },
+    });
   }
 
   const outHeaders = new Headers(CORS_HEADERS);
-  outHeaders.set('Content-Type', upstream.headers.get('content-type') || 'video/mp2t');
+  outHeaders.set('Content-Type', resolvedContentType);
   const acceptRanges = upstream.headers.get('accept-ranges');
   const contentRange = upstream.headers.get('content-range');
   const contentLength = upstream.headers.get('content-length');
@@ -1517,7 +1616,7 @@ async function handleMediaProxy(request: Request, url: URL): Promise<Response> {
   if (contentLength) outHeaders.set('Content-Length', contentLength);
   outHeaders.set('Cache-Control', 'public, max-age=120');
 
-  return new Response(upstream.body, {
+  return new Response(responseBody, {
     status: upstream.status,
     headers: outHeaders,
   });

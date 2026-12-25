@@ -7,6 +7,7 @@ import {
   assertSafePublicHttpUrl,
   convertSrtTextToVtt,
   extractMediaLinksFromText,
+  handleApiRequest,
   rewriteM3u8Manifest,
   unpackDeanEdwards,
   unwrapVidprimeProxyUrl,
@@ -154,4 +155,46 @@ test('sortedPairId and username validation behave deterministically', () => {
   assert.equal(isValidUsername('@by_monta'), true);
   assert.equal(isValidUsername('ab'), false);
   assert.equal(isValidUsername('bad user!'), false);
+});
+
+test('/api/proxy forwards disguised MPEG-TS binary segments sent as text/html and blocks real HTML pages', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const u = String(input);
+    if (u.includes('ts-disguised')) {
+      const mpegTsBytes = new Uint8Array([0x47, 0x40, 0x00, 0x30, 0xa6, 0x00, 0xff, 0xff]);
+      return new Response(mpegTsBytes, {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      });
+    }
+    return new Response('<!DOCTYPE html><html><body>Blocked</body></html>', {
+      status: 200,
+      headers: { 'Content-Type': 'text/html; charset=utf-8' },
+    });
+  }) as typeof fetch;
+
+  try {
+    const tsReq = new Request(
+      'https://cineeeee.ossoss123w.workers.dev/api/proxy?url=' +
+        encodeURIComponent('https://cdn.example.com/ts-disguised.html')
+    );
+    const tsRes = await handleApiRequest(tsReq);
+    assert.ok(tsRes);
+    assert.equal(tsRes.status, 200);
+    assert.equal(tsRes.headers.get('content-type'), 'video/mp2t');
+    const outBytes = new Uint8Array(await tsRes.arrayBuffer());
+    assert.equal(outBytes[0], 0x47);
+    assert.equal(outBytes.length, 8);
+
+    const htmlReq = new Request(
+      'https://cineeeee.ossoss123w.workers.dev/api/proxy?url=' +
+        encodeURIComponent('https://cdn.example.com/blocked.html')
+    );
+    const htmlRes = await handleApiRequest(htmlReq);
+    assert.ok(htmlRes);
+    assert.equal(htmlRes.status, 415);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

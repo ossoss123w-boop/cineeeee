@@ -647,17 +647,23 @@ export function PlayerModal({
         }
       });
 
+      let netRetries = 0;
+      hls.on(Hls.Events.FRAG_LOADED, () => {
+        netRetries = 0;
+      });
       hls.on(Hls.Events.ERROR, (_evt, data) => {
         if (!data.fatal) return;
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 2) {
+          netRetries += 1;
           hls.startLoad();
           return;
         }
-        if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && netRetries < 2) {
+          netRetries += 1;
           hls.recoverMediaError();
           return;
         }
-        // Unrecoverable HLS stream error -> try next verified mirror, then Embed fallback
+        // Unrecoverable HLS stream error -> try next verified mirror, then Embed fallback (except sub-ar-pro)
         hls.destroy();
         if (hlsRef.current === hls) hlsRef.current = null;
         rotateToNextMirrorRef.current(streamUrl, 'hls');
@@ -1352,7 +1358,7 @@ export function PlayerModal({
           setSubtitleUrlInput(autoSub);
         }
 
-        if (opts.allowFallback) {
+        if (opts.allowFallback && preset.modeKey !== 'sub-ar-pro') {
           const requestedId =
             workerRes?.fallbackProviderId ||
             getDefaultFallbackProviderId(preset.modeKey, Boolean(imdbId));
@@ -1398,6 +1404,14 @@ export function PlayerModal({
             season: targetSeason,
             episode: targetEp,
           });
+        } else if (preset.modeKey === 'sub-ar-pro') {
+          setActiveDirectUrl('');
+          setDirectUrlInput('');
+          setServerGroup('direct');
+          setServerIdx(preset.serverIdx);
+          setAutoFallbackNotice(
+            'No se pudo extraer un stream HTML5 directo sin anuncios en este intento. Pulsa Reintentar HTML5 (no se abrirán embeds con anuncios).'
+          );
         }
       } finally {
         if (extractReqSeqRef.current === reqId) {
@@ -1456,6 +1470,17 @@ export function PlayerModal({
         serverUrl: nextUrl,
         subtitleUrl: nextSub,
       });
+      return;
+    }
+
+    if (activeHtml5Preset.modeKey === 'sub-ar-pro') {
+      setActiveDirectUrl('');
+      setDirectUrlInput('');
+      setServerGroup('direct');
+      setServerIdx(activeHtml5Preset.serverIdx);
+      setAutoFallbackNotice(
+        'Los espejos HTML5 sin anuncios fallaron al cargar este título. Pulsa Reintentar extracción o prueba otro espejo.'
+      );
       return;
     }
 
@@ -2091,27 +2116,31 @@ export function PlayerModal({
                       type="button"
                       onClick={() => {
                         autoExtractKeyRef.current = '';
-                        void extractHtml5Preset(serverIdx, { allowFallback: true });
+                        void extractHtml5Preset(serverIdx, {
+                          allowFallback: activeHtml5Preset.modeKey !== 'sub-ar-pro',
+                        });
                       }}
                       className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#e50914] hover:bg-red-600 text-white text-xs font-bold transition-colors"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
                       <span>Reintentar extracción</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        handleSelectEmbedServer(
-                          getDefaultFallbackProviderId(
-                            activeHtml5Preset.modeKey,
-                            Boolean(imdbId)
+                    {activeHtml5Preset.modeKey !== 'sub-ar-pro' && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleSelectEmbedServer(
+                            getDefaultFallbackProviderId(
+                              activeHtml5Preset.modeKey,
+                              Boolean(imdbId)
+                            )
                           )
-                        )
-                      }
-                      className="px-4 py-2 rounded-xl bg-white hover:bg-zinc-200 text-black text-xs font-bold transition-colors"
-                    >
-                      Abrir respaldo Embed
-                    </button>
+                        }
+                        className="px-4 py-2 rounded-xl bg-white hover:bg-zinc-200 text-black text-xs font-bold transition-colors"
+                      >
+                        Abrir respaldo Embed
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
