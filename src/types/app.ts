@@ -205,6 +205,9 @@ export interface Html5MirrorOption {
   subtitleUrl: string;
   sourceName: string;
   lang: string;
+  qualityLabel?: string;
+  latencyMs?: number;
+  directAccess?: boolean;
 }
 
 export interface SpanishMirrorOption {

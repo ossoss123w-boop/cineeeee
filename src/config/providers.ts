@@ -114,7 +114,7 @@ export const HTML5_PRESETS: Html5PresetConfig[] = [
     trackLabel: 'العربية (Árabe)',
     subtitleEnabled: true,
     qualityBadge: 'Máx. calidad (4K/1080p)',
-    description: 'Extracción multi-fuente directa sin anuncios en máxima calidad con subtítulos árabes.',
+    description: 'Hasta 10 espejos 4K/1080p en paralelo, carga rápida y cambio automático sin anuncios.',
   },
 ];
 
@@ -169,6 +169,12 @@ export async function resolveWorkerHtml5Source(params: {
         subtitleUrl: sanitizeHttpUrl(m?.subtitleUrl || '') || subtitleUrl,
         sourceName: typeof m?.sourceName === 'string' && m.sourceName ? m.sourceName : 'Extractor HTML5',
         lang: typeof m?.lang === 'string' && m.lang ? m.lang : 'ES',
+        qualityLabel: typeof m?.qualityLabel === 'string' ? m.qualityLabel : undefined,
+        latencyMs:
+          typeof m?.latencyMs === 'number' && Number.isFinite(m.latencyMs)
+            ? Math.max(1, Math.round(m.latencyMs))
+            : undefined,
+        directAccess: Boolean(m?.directAccess),
       }))
       .filter((m) => Boolean(m.videoUrl));
 

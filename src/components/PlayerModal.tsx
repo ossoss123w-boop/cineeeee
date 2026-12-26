@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import {
   TV_PLAYER_ACTION_EVENT,
+  isSmartTvUserAgent,
   useTvNavigation,
   type TvPlayerActionDetail,
 } from '../context/TvNavigationContext';
@@ -254,7 +255,11 @@ export function PlayerModal({
   const availableMirrorsRef = useRef<Html5MirrorOption[]>([]);
   const activeSubtitleUrlRef = useRef<string>(sanitizeHttpUrl(target?.directSubtitleUrl || ''));
   const displayClockSecRef = useRef<number>(target?.resumeSeconds || 0);
-  const rotateToNextMirrorRef = useRef<(failedUrl: string, reason: 'hls' | 'video') => void>(
+  const desiredResumeSecRef = useRef<number>(target?.resumeSeconds || 0);
+  const streamHealthyRef = useRef<boolean>(false);
+  const startupWatchdogTimerRef = useRef<number | null>(null);
+  const stallWatchdogTimerRef = useRef<number | null>(null);
+  const rotateToNextMirrorRef = useRef<(failedUrl: string, reason: 'hls' | 'video' | 'slow') => void>(
     () => {}
   );
 
@@ -294,7 +299,8 @@ export function PlayerModal({
   const roomChatEndRef = useRef<HTMLDivElement | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
-  const { setIsPlayerOpen, openVirtualKeyboardForElement } = useTvNavigation();
+  const { setIsPlayerOpen, openVirtualKeyboardForElement, virtualKeyboard, selectPicker } =
+    useTvNavigation();
 
   useEffect(() => {
     setIsPlayerOpen(isOpen);
@@ -388,6 +394,7 @@ export function PlayerModal({
     const startSec = Math.max(0, target.resumeSeconds || 0);
     setPositionSeconds(startSec);
     setDisplayClockSec(startSec);
+    desiredResumeSecRef.current = startSec;
     setPlaybackUpdatedAtMs(Date.now());
     setIsPlaying(Boolean(safeVideo));
     latestSyncStateRef.current = {
@@ -578,21 +585,60 @@ export function PlayerModal({
     return () => window.clearTimeout(t);
   }, [serverGroup, resolvedTrackSrc, activeHtml5Preset.subtitleEnabled, activeHtml5Preset.serverIdx]);
 
-  // Mount HLS.js or native <video> stream at highest resolution
+  const clearStreamWatchdogs = useCallback(() => {
+    if (startupWatchdogTimerRef.current !== null) {
+      window.clearTimeout(startupWatchdogTimerRef.current);
+      startupWatchdogTimerRef.current = null;
+    }
+    if (stallWatchdogTimerRef.current !== null) {
+      window.clearTimeout(stallWatchdogTimerRef.current);
+      stallWatchdogTimerRef.current = null;
+    }
+  }, []);
+
+  const hasUntriedMirrorFor = useCallback((currentUrl: string): boolean => {
+    const cleanCurrent = sanitizeDirectStreamUrl(currentUrl);
+    return availableMirrorsRef.current.some((m) => {
+      const clean = sanitizeDirectStreamUrl(m.videoUrl);
+      return Boolean(clean && clean !== cleanCurrent && !failedMirrorUrlsRef.current.has(clean));
+    });
+  }, []);
+
+  // Mount HLS.js or native <video> stream at highest resolution with startup & stall watchdog
   useEffect(() => {
+    clearStreamWatchdogs();
     if (hlsRef.current) {
       hlsRef.current.destroy();
       hlsRef.current = null;
     }
+    streamHealthyRef.current = false;
     setHlsQualities([]);
     setSelectedHlsLevel(-1);
-    setDetectedQualityLabel('Máx. calidad');
+    const activeMirrorObj = availableMirrorsRef.current.find((m) => m.id === activeMirrorId);
+    setDetectedQualityLabel(
+      activeMirrorObj?.qualityLabel
+        ? activeMirrorObj.qualityLabel === '4K'
+          ? '4K UHD'
+          : `${activeMirrorObj.qualityLabel} HD`
+        : 'Máx. calidad'
+    );
     setNeedsUnmuteTap(false);
     resumeAppliedRef.current = false;
 
     const vid = videoRef.current;
     const streamUrl = sanitizeHttpUrl(activeDirectUrl);
     if (!vid || serverGroup !== 'direct' || !streamUrl) return;
+
+    // Auto-switch to a faster mirror if the current one takes >4.5s without delivering first data
+    if (hasUntriedMirrorFor(streamUrl)) {
+      startupWatchdogTimerRef.current = window.setTimeout(() => {
+        if (!streamHealthyRef.current && videoRef.current && !videoRef.current.paused) {
+          rotateToNextMirrorRef.current(streamUrl, 'slow');
+        } else if (!streamHealthyRef.current && videoRef.current?.readyState === 0) {
+          rotateToNextMirrorRef.current(streamUrl, 'slow');
+        }
+      }, 4500);
+    }
 
     if (isHlsStream(streamUrl) && Hls.isSupported()) {
       const hls = new Hls({
@@ -601,6 +647,8 @@ export function PlayerModal({
         capLevelToPlayerSize: false,
         maxBufferLength: 60,
         maxMaxBufferLength: 120,
+        manifestLoadingTimeOut: 6000,
+        fragLoadingTimeOut: 8000,
       });
       hlsRef.current = hls;
       hls.loadSource(streamUrl);
@@ -650,26 +698,30 @@ export function PlayerModal({
       let netRetries = 0;
       hls.on(Hls.Events.FRAG_LOADED, () => {
         netRetries = 0;
+        streamHealthyRef.current = true;
+        clearStreamWatchdogs();
       });
       hls.on(Hls.Events.ERROR, (_evt, data) => {
         if (!data.fatal) return;
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 2) {
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 1) {
           netRetries += 1;
           hls.startLoad();
           return;
         }
-        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && netRetries < 2) {
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && netRetries < 1) {
           netRetries += 1;
           hls.recoverMediaError();
           return;
         }
         // Unrecoverable HLS stream error -> try next verified mirror, then Embed fallback (except sub-ar-pro)
+        clearStreamWatchdogs();
         hls.destroy();
         if (hlsRef.current === hls) hlsRef.current = null;
         rotateToNextMirrorRef.current(streamUrl, 'hls');
       });
 
       return () => {
+        clearStreamWatchdogs();
         hls.destroy();
         if (hlsRef.current === hls) hlsRef.current = null;
       };
@@ -679,9 +731,18 @@ export function PlayerModal({
     vid.src = streamUrl;
     vid.load();
     return () => {
+      clearStreamWatchdogs();
       vid.removeAttribute('src');
     };
-  }, [activeDirectUrl, serverGroup, serverIdx, activeHtml5Preset.modeKey]);
+  }, [
+    activeDirectUrl,
+    activeMirrorId,
+    serverGroup,
+    serverIdx,
+    activeHtml5Preset.modeKey,
+    clearStreamWatchdogs,
+    hasUntriedMirrorFor,
+  ]);
 
   // Apply remote Watch2Together state onto local state + <video>
   const applyRemoteRoomState = useCallback(
@@ -1220,21 +1281,28 @@ export function PlayerModal({
   // Hotkeys & PS4/TV Controller Player Actions
   useEffect(() => {
     if (!isOpen) return;
+    const isSmartTv = isSmartTvUserAgent();
     const onKey = (e: KeyboardEvent) => {
+      if (virtualKeyboard || selectPicker) return;
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+
       const active = document.activeElement as HTMLElement | null;
       const tag = (active?.tagName || '').toLowerCase();
       const inputType = active instanceof HTMLInputElement ? active.type.toLowerCase() : '';
       if (tag === 'input' && inputType !== 'range') return;
       if (tag === 'textarea' || tag === 'select') return;
 
+      const canArrowSeek =
+        !isSmartTv || tag === 'video' || (tag === 'input' && inputType === 'range');
+
       // Spacebar toggles play/pause only when not activating a focused button/link
       if (e.key === ' ' && tag !== 'button' && tag !== 'a') {
         e.preventDefault();
         handleTogglePlayPause();
-      } else if ((tag === 'video' || (tag === 'input' && inputType === 'range')) && e.key === 'ArrowLeft') {
+      } else if (canArrowSeek && e.key === 'ArrowLeft') {
         e.preventDefault();
         handleSeekDelta(-5);
-      } else if ((tag === 'video' || (tag === 'input' && inputType === 'range')) && e.key === 'ArrowRight') {
+      } else if (canArrowSeek && e.key === 'ArrowRight') {
         e.preventDefault();
         handleSeekDelta(5);
       }
@@ -1265,7 +1333,14 @@ export function PlayerModal({
       window.removeEventListener('keydown', onKey);
       window.removeEventListener(TV_PLAYER_ACTION_EVENT, onTvPlayerAction);
     };
-  }, [isOpen, handleTogglePlayPause, handleSeekDelta, toggleStageFullscreen]);
+  }, [
+    isOpen,
+    virtualKeyboard,
+    selectPicker,
+    handleTogglePlayPause,
+    handleSeekDelta,
+    toggleStageFullscreen,
+  ]);
 
   // Extract stream + ES/AR subtitle via Cloudflare Worker /api/html5 with seamless Embed fallback
   const extractHtml5Preset = useCallback(
@@ -1435,7 +1510,8 @@ export function PlayerModal({
     displayClockSecRef.current = displayClockSec;
   }, [displayClockSec]);
 
-  rotateToNextMirrorRef.current = (failedUrl: string, reason: 'hls' | 'video') => {
+  rotateToNextMirrorRef.current = (failedUrl: string, reason: 'hls' | 'video' | 'slow') => {
+    clearStreamWatchdogs();
     const normalizedFail = sanitizeDirectStreamUrl(failedUrl);
     if (normalizedFail) {
       failedMirrorUrlsRef.current.add(normalizedFail);
@@ -1449,6 +1525,7 @@ export function PlayerModal({
       const nextSub = activeHtml5Preset.subtitleEnabled
         ? sanitizeHttpUrl(nextMirror.subtitleUrl || activeSubtitleUrlRef.current)
         : '';
+      desiredResumeSecRef.current = displayClockSecRef.current;
       setActiveMirrorId(nextMirror.id);
       setActiveDirectUrl(nextUrl);
       setDirectUrlInput(nextUrl);
@@ -1457,7 +1534,9 @@ export function PlayerModal({
         setSubtitleUrlInput(nextSub);
       }
       setAutoFallbackNotice(
-        `El espejo anterior no respondió; cambiando automáticamente a ${nextMirror.label}.`
+        reason === 'slow'
+          ? `El espejo anterior tardó demasiado en cargar; cambiando automáticamente a ${nextMirror.label}.`
+          : `El espejo anterior no respondió; cambiando automáticamente a ${nextMirror.label}.`
       );
       resumeAppliedRef.current = false;
       void broadcastRoomUpdate({
@@ -1581,6 +1660,9 @@ export function PlayerModal({
   const handleSelectHtml5Mirror = (mirror: Html5MirrorOption) => {
     const nextUrl = sanitizeDirectStreamUrl(mirror.videoUrl);
     if (!nextUrl) return;
+    clearStreamWatchdogs();
+    failedMirrorUrlsRef.current.delete(nextUrl);
+    desiredResumeSecRef.current = displayClockSecRef.current;
     const preset = activeHtml5Preset;
     const nextSub = preset.subtitleEnabled
       ? sanitizeHttpUrl(mirror.subtitleUrl || activeSubtitleUrl)
@@ -1993,7 +2075,7 @@ export function PlayerModal({
                               (Date.now() - (roomDoc.playbackUpdatedAtMs || Date.now())) / 1000
                             )
                           : 0)
-                      : target?.resumeSeconds || 0;
+                      : desiredResumeSecRef.current;
                     if (!resumeAppliedRef.current) {
                       resumeAppliedRef.current = true;
                       runWithRemoteSyncGuard(() => {
@@ -2007,6 +2089,38 @@ export function PlayerModal({
                       });
                     }
                   }}
+                  onLoadedData={() => {
+                    streamHealthyRef.current = true;
+                    clearStreamWatchdogs();
+                  }}
+                  onCanPlay={() => {
+                    streamHealthyRef.current = true;
+                    clearStreamWatchdogs();
+                  }}
+                  onPlaying={() => {
+                    streamHealthyRef.current = true;
+                    clearStreamWatchdogs();
+                  }}
+                  onWaiting={(e) => {
+                    const vid = e.currentTarget;
+                    if (
+                      serverGroup !== 'direct' ||
+                      vid.paused ||
+                      !activeDirectUrl ||
+                      !hasUntriedMirrorFor(activeDirectUrl)
+                    ) {
+                      return;
+                    }
+                    if (stallWatchdogTimerRef.current !== null) {
+                      window.clearTimeout(stallWatchdogTimerRef.current);
+                    }
+                    const stalledUrl = activeDirectUrl;
+                    stallWatchdogTimerRef.current = window.setTimeout(() => {
+                      if (videoRef.current && !videoRef.current.paused && videoRef.current.readyState < 3) {
+                        rotateToNextMirrorRef.current(stalledUrl, 'slow');
+                      }
+                    }, 6500);
+                  }}
                   onPlay={(e) => {
                     if (isGuardActive()) return;
                     const vid = e.currentTarget;
@@ -2019,6 +2133,7 @@ export function PlayerModal({
                     });
                   }}
                   onPause={(e) => {
+                    clearStreamWatchdogs();
                     if (isGuardActive()) return;
                     const vid = e.currentTarget;
                     lastHistorySaveRef.current = 0;
@@ -2051,10 +2166,16 @@ export function PlayerModal({
                     });
                   }}
                   onTimeUpdate={(e) => {
+                    streamHealthyRef.current = true;
+                    if (stallWatchdogTimerRef.current !== null) {
+                      window.clearTimeout(stallWatchdogTimerRef.current);
+                      stallWatchdogTimerRef.current = null;
+                    }
                     const vid = e.currentTarget;
                     const cur = vid.currentTime || 0;
                     const dur = Number.isFinite(vid.duration) ? vid.duration : durationSeconds;
                     setDisplayClockSec(cur);
+                    desiredResumeSecRef.current = cur;
                     if (dur > 0) setDurationSeconds(dur);
                     persistHistory(cur, dur);
                   }}
@@ -2353,27 +2474,47 @@ export function PlayerModal({
               </div>
 
               {serverGroup === 'direct' && availableMirrors.length > 0 && (
-                <div className="flex flex-wrap items-center gap-2 rounded-xl bg-black/30 border border-white/10 px-3 py-2">
-                  <span className="text-[11px] font-semibold text-emerald-300 shrink-0">
-                    {isDubPreset(activeHtml5Preset.modeKey)
-                      ? `Espejos verificados en Español (${availableMirrors.length}):`
-                      : `Espejos verificados (${availableMirrors.length}):`}
-                  </span>
+                <div className="space-y-2 rounded-xl bg-black/35 border border-white/10 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-emerald-300">
+                      {isDubPreset(activeHtml5Preset.modeKey)
+                        ? `Espejos verificados en Español (${availableMirrors.length})`
+                        : `Espejos HTML5 verificados (${availableMirrors.length})`}
+                    </span>
+                    <span className="text-[11px] text-zinc-400">
+                      Cambio automático si un espejo tarda o se traba
+                    </span>
+                  </div>
                   <div className="flex flex-wrap gap-1.5">
                     {availableMirrors.map((mirror) => {
                       const active = activeMirrorId === mirror.id;
+                      const cleanUrl = sanitizeDirectStreamUrl(mirror.videoUrl);
+                      const wasSkipped = Boolean(
+                        cleanUrl && failedMirrorUrlsRef.current.has(cleanUrl) && !active
+                      );
                       return (
                         <button
                           key={mirror.id}
                           type="button"
                           onClick={() => handleSelectHtml5Mirror(mirror)}
-                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
+                          className={`inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors ${
                             active
                               ? 'bg-emerald-500 border-emerald-300 text-black'
-                              : 'bg-[#1b2030] hover:bg-[#252b40] border-white/10 text-zinc-200'
+                              : wasSkipped
+                                ? 'bg-[#171923] hover:bg-[#222637] border-red-400/25 text-zinc-400 opacity-70'
+                                : 'bg-[#1b2030] hover:bg-[#252b40] border-white/10 text-zinc-100'
                           }`}
                         >
                           <span>{mirror.label}</span>
+                          {typeof mirror.latencyMs === 'number' && (
+                            <span
+                              className={`font-mono-nums text-[10px] ${
+                                active ? 'text-black/75' : 'text-zinc-400'
+                              }`}
+                            >
+                              {mirror.latencyMs}ms
+                            </span>
+                          )}
                         </button>
                       );
                     })}

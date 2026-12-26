@@ -2,12 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { HTML5_PRESETS, PROVEEDORES, getHtml5PresetByIdx, resolveProviderUrl } from '../src/config/providers.ts';
+import { isSmartTvUserAgent, shouldInterceptArrowForTv } from '../src/context/TvNavigationContext.tsx';
 import { sanitizeHttpUrl, sortedPairId, isValidUsername } from '../src/utils/security.ts';
 import {
   assertSafePublicHttpUrl,
   convertSrtTextToVtt,
+  decryptVidnestEnvelope,
+  decryptVidrockToken,
   extractMediaLinksFromText,
   handleApiRequest,
+  normalizeStreamDedupKey,
+  parseMaxM3u8Height,
+  rankExtractedStreams,
   rewriteM3u8Manifest,
   unpackDeanEdwards,
   unwrapVidprimeProxyUrl,
@@ -198,3 +204,171 @@ test('/api/proxy forwards disguised MPEG-TS binary segments sent as text/html an
     globalThis.fetch = originalFetch;
   }
 });
+
+test('VidRock & VidNest AES-GCM decryptors, resolution parser, dedup key, and speed ranking work accurately', async () => {
+  // 1. VidRock AES-256-GCM round-trip
+  const vrHex = '7f3e9c2a8b5d1f4e6a9c3b7d2e5f8a1c4b6d9e2f5a8c1b4d7e9f2a5c8b1d4e7f';
+  const vrKeyBytes = new Uint8Array(vrHex.length / 2);
+  for (let i = 0; i < vrKeyBytes.length; i += 1) {
+    vrKeyBytes[i] = parseInt(vrHex.slice(i * 2, i * 2 + 2), 16);
+  }
+  const vrKey = await crypto.subtle.importKey('raw', vrKeyBytes, { name: 'AES-GCM' }, false, ['encrypt']);
+  const vrIv = crypto.getRandomValues(new Uint8Array(12));
+  const vrCipher = new Uint8Array(
+    await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: vrIv },
+      vrKey,
+      new TextEncoder().encode('https://cdn.example.com/1080/master.m3u8')
+    )
+  );
+  const vrCombined = new Uint8Array(vrIv.length + vrCipher.length);
+  vrCombined.set(vrIv, 0);
+  vrCombined.set(vrCipher, vrIv.length);
+  const vrToken = Buffer.from(vrCombined)
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+  assert.equal(await decryptVidrockToken(vrToken), 'https://cdn.example.com/1080/master.m3u8');
+
+  // 2. VidNest v2 envelope AES-256-GCM round-trip
+  const nonce = 'test-nonce-123';
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(`${nonce}|K3p8vQ2mX9rL5wZ0fN7bG1sH4tJ6dC9_y8S3wM1nQ5pL2`)
+  );
+  const vnKey = await crypto.subtle.importKey('raw', digest, { name: 'AES-GCM' }, false, ['encrypt']);
+  const vnIv = crypto.getRandomValues(new Uint8Array(12));
+  const vnCipher = new Uint8Array(
+    await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: vnIv },
+      vnKey,
+      new TextEncoder().encode(JSON.stringify({ status: 'success', url: 'https://cdn.example.com/4k/master.m3u8' }))
+    )
+  );
+  const vnCombined = new Uint8Array(vnIv.length + vnCipher.length);
+  vnCombined.set(vnIv, 0);
+  vnCombined.set(vnCipher, vnIv.length);
+  const vnB64Url = Buffer.from(vnCombined)
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+  assert.deepEqual(await decryptVidnestEnvelope({ v: 2, n: nonce, d: vnB64Url }), {
+    status: 'success',
+    url: 'https://cdn.example.com/4k/master.m3u8',
+  });
+
+  // 3. Resolution parser ignores random hashes while matching #EXT-X-STREAM-INF heights
+  const fakeHashManifest = '#EXTM3U\n#EXTINF:5.0,\nhttps://cdn.example.com/seg_4k_abc123.ts';
+  assert.equal(parseMaxM3u8Height(fakeHashManifest, 'https://cdn.example.com/hls/item'), 0);
+  const realMaster = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=854x480\n480.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=9000000,RESOLUTION=3840x2160\n2160.m3u8';
+  assert.equal(parseMaxM3u8Height(realMaster), 2160);
+
+  // 4. Dedup key strips volatile Expires/Signature params
+  assert.equal(
+    normalizeStreamDedupKey('https://img1.hscow.com/hls/720/index.m3u8?Expires=111&Signature=abc'),
+    normalizeStreamDedupKey('https://img1.hscow.com/hls/720/index.m3u8?Expires=222&Signature=xyz')
+  );
+
+  // 5. Ranking prioritizes higher quality, direct CORS access, and lower latency
+  const ranked = rankExtractedStreams([
+    { id: 'slow-480', heightHint: 480, latencyMs: 900, directAccess: false },
+    { id: 'fast-direct-720', heightHint: 720, latencyMs: 60, directAccess: true },
+    { id: 'fast-4k', heightHint: 2160, latencyMs: 80, directAccess: false },
+  ]);
+  assert.equal(ranked[0].id, 'fast-4k');
+  assert.equal(ranked[1].id, 'fast-direct-720');
+  assert.equal(ranked[2].id, 'slow-480');
+});
+
+test('PC arrow keys are never hijacked as PS4/TV mode while Smart TV remotes and Virtual Keyboard remain supported', () => {
+  const pcChromeUa =
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
+  const vidaaTvUa =
+    'Mozilla/5.0 (Linux; VIDAA; Hisense) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/110.0.0.0 Safari/537.36';
+
+  assert.equal(isSmartTvUserAgent(pcChromeUa), false);
+  assert.equal(isSmartTvUserAgent(vidaaTvUa), true);
+
+  // Desktop PC in player: ArrowLeft/ArrowRight must NOT be intercepted so PlayerModal seeks ±5s
+  assert.equal(
+    shouldInterceptArrowForTv({
+      key: 'ArrowRight',
+      isSmartTv: false,
+      isPlayerOpen: true,
+      hasVirtualKeyboard: false,
+      hasSelectPicker: false,
+      isRangeInput: false,
+      isTextField: false,
+    }),
+    false
+  );
+  assert.equal(
+    shouldInterceptArrowForTv({
+      key: 'ArrowLeft',
+      isSmartTv: false,
+      isPlayerOpen: true,
+      hasVirtualKeyboard: false,
+      hasSelectPicker: false,
+      isRangeInput: false,
+      isTextField: false,
+    }),
+    false
+  );
+
+  // Desktop PC outside player: arrows stay native (page scroll / browser behavior)
+  assert.equal(
+    shouldInterceptArrowForTv({
+      key: 'ArrowDown',
+      isSmartTv: false,
+      isPlayerOpen: false,
+      hasVirtualKeyboard: false,
+      hasSelectPicker: false,
+      isRangeInput: false,
+      isTextField: false,
+    }),
+    false
+  );
+
+  // Virtual Keyboard or Select Picker open: arrows navigate keys/options even on PC
+  assert.equal(
+    shouldInterceptArrowForTv({
+      key: 'ArrowRight',
+      isSmartTv: false,
+      isPlayerOpen: true,
+      hasVirtualKeyboard: true,
+      hasSelectPicker: false,
+      isRangeInput: false,
+      isTextField: false,
+    }),
+    true
+  );
+
+  // Hisense VIDAA Smart TV browser: arrows navigate UI except Left/Right on range slider
+  assert.equal(
+    shouldInterceptArrowForTv({
+      key: 'ArrowRight',
+      isSmartTv: true,
+      isPlayerOpen: true,
+      hasVirtualKeyboard: false,
+      hasSelectPicker: false,
+      isRangeInput: false,
+      isTextField: false,
+    }),
+    true
+  );
+  assert.equal(
+    shouldInterceptArrowForTv({
+      key: 'ArrowRight',
+      isSmartTv: true,
+      isPlayerOpen: true,
+      hasVirtualKeyboard: false,
+      hasSelectPicker: false,
+      isRangeInput: true,
+      isTextField: false,
+    }),
+    false
+  );
+});
+

@@ -40,6 +40,60 @@ export type TvPlayerActionDetail =
   | { action: 'focusServers' }
   | { action: 'openSearch' };
 
+const SMART_TV_UA_RE =
+  /vidaa|hisense|web0s|webos|tizen|smart-tv|smarttv|netcast|bravia|hbbtv|viera|philipstv|aft[a-z]|android tv|googletv|roku/i;
+
+export function isSmartTvUserAgent(ua?: string): boolean {
+  const source =
+    typeof ua === 'string'
+      ? ua
+      : typeof navigator !== 'undefined'
+        ? navigator.userAgent || ''
+        : '';
+  return SMART_TV_UA_RE.test(source);
+}
+
+export interface ArrowInterceptContext {
+  key: string;
+  isSmartTv: boolean;
+  isPlayerOpen: boolean;
+  hasVirtualKeyboard: boolean;
+  hasSelectPicker: boolean;
+  isRangeInput: boolean;
+  isTextField: boolean;
+}
+
+export function shouldInterceptArrowForTv(ctx: ArrowInterceptContext): boolean {
+  if (
+    ctx.key !== 'ArrowUp' &&
+    ctx.key !== 'ArrowDown' &&
+    ctx.key !== 'ArrowLeft' &&
+    ctx.key !== 'ArrowRight'
+  ) {
+    return false;
+  }
+
+  // Virtual Keyboard and Select Picker overlays always support arrow navigation
+  if (ctx.hasVirtualKeyboard || ctx.hasSelectPicker) {
+    return true;
+  }
+
+  // Desktop PC browsers: never hijack keyboard arrows into PS4/TV mode (DualShock 4 uses Gamepad API)
+  if (!ctx.isSmartTv) {
+    return false;
+  }
+
+  // Smart TV remotes: keep Left/Right for range slider scrubbing and native text inputs
+  if (ctx.isRangeInput && (ctx.key === 'ArrowLeft' || ctx.key === 'ArrowRight')) {
+    return false;
+  }
+  if (ctx.isTextField && (ctx.key === 'ArrowLeft' || ctx.key === 'ArrowRight')) {
+    return false;
+  }
+
+  return true;
+}
+
 export function dispatchTvPlayerAction(detail: TvPlayerActionDetail): void {
   if (typeof window === 'undefined') return;
   window.dispatchEvent(new CustomEvent<TvPlayerActionDetail>(TV_PLAYER_ACTION_EVENT, { detail }));
@@ -456,24 +510,33 @@ export function TvNavigationProvider({ children }: { children: ReactNode }) {
         return;
       }
 
-      // Arrow keys: always move focus on TV remote / Virtual Keyboard (except inside timeline slider)
+      // Arrow keys: move focus on Smart TV remote / Virtual Keyboard / Select Picker,
+      // while leaving desktop PC keyboard arrows free (player seek ±5s, scrolling, cursor)
       if (
         e.key === 'ArrowUp' ||
         e.key === 'ArrowDown' ||
         e.key === 'ArrowLeft' ||
         e.key === 'ArrowRight'
       ) {
-        // Inside range slider in Player, keep Left/Right for ±5s scrub
-        if (tag === 'input' && inputType === 'range' && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
-          return;
-        }
-        // Inside a real desktop typing box (when Virtual Keyboard is NOT open), keep Left/Right cursor movement
-        if (isTextField && !vkRef.current && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+        const isSmartTv = isSmartTvUserAgent();
+        const isRangeInput = tag === 'input' && inputType === 'range';
+        if (
+          !shouldInterceptArrowForTv({
+            key: e.key,
+            isSmartTv,
+            isPlayerOpen: isPlayerOpenRef.current,
+            hasVirtualKeyboard: Boolean(vkRef.current),
+            hasSelectPicker: Boolean(selectRef.current),
+            isRangeInput,
+            isTextField,
+          })
+        ) {
           return;
         }
 
-        // Only hijack Arrows in Player if NOT on range slider (note ArrowLeft/Right outside focus seeks only when not navigating!)
-        setTvModeActive(true);
+        if (isSmartTv) {
+          setTvModeActive(true);
+        }
         e.preventDefault();
         const dirMap: Record<string, TvDirection> = {
           ArrowUp: 'up',
@@ -485,8 +548,8 @@ export function TvNavigationProvider({ children }: { children: ReactNode }) {
         return;
       }
 
-      // Enter key on focused input/select in TV mode opens virtual keyboard / select picker
-      if (e.key === 'Enter' && (tvModeActive || gamepadConnected)) {
+      // Enter key on focused input/select in TV / PS4 mode opens virtual keyboard / select picker
+      if (e.key === 'Enter' && (tvModeActive || gamepadConnected || isSmartTvUserAgent())) {
         if (active && (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement || active instanceof HTMLSelectElement)) {
           if (active instanceof HTMLSelectElement || (active instanceof HTMLInputElement && active.type !== 'submit' && active.type !== 'range')) {
             e.preventDefault();
@@ -496,8 +559,18 @@ export function TvNavigationProvider({ children }: { children: ReactNode }) {
       }
     };
 
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.pointerType === 'mouse' && !gamepadConnected && !isSmartTvUserAgent() && tvModeActive) {
+        setTvModeActive(false);
+      }
+    };
+
     window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
+    window.addEventListener('pointerdown', onPointerDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('pointerdown', onPointerDown, true);
+    };
   }, [tvModeActive, gamepadConnected, triggerBackAction, activateFocusedElement]);
 
   // PlayStation 4 DualShock 4 Gamepad API Poll Loop
