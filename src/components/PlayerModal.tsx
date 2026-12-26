@@ -57,6 +57,7 @@ import {
 import type {
   EpisodeSummary,
   Html5MirrorOption,
+  Html5SubtitleOption,
   MediaType,
   PlayerTarget,
   ServerGroup,
@@ -236,10 +237,25 @@ export function PlayerModal({
     sanitizeHttpUrl(target?.directSubtitleUrl || '')
   );
   const [presetStreams, setPresetStreams] = useState<
-    Record<number, { videoUrl: string; subtitleUrl: string; mirrors?: Html5MirrorOption[] }>
+    Record<
+      number,
+      {
+        videoUrl: string;
+        subtitleUrl: string;
+        subtitleLang?: 'ar' | 'es';
+        subtitleMirrors?: Html5SubtitleOption[];
+        mirrors?: Html5MirrorOption[];
+      }
+    >
   >({});
+  const [originalLanguage, setOriginalLanguage] = useState<string>(
+    target?.itemMeta?.original_language || ''
+  );
   const [availableMirrors, setAvailableMirrors] = useState<Html5MirrorOption[]>([]);
   const [activeMirrorId, setActiveMirrorId] = useState<string>('');
+  const [availableSubtitles, setAvailableSubtitles] = useState<Html5SubtitleOption[]>([]);
+  const [activeSubtitleId, setActiveSubtitleId] = useState<string>('');
+  const [activeSubtitleLang, setActiveSubtitleLang] = useState<'ar' | 'es'>('ar');
   const [spanishMirrors, setSpanishMirrors] = useState<SpanishMirrorOption[]>([]);
   const [loadingSpanishMirrors, setLoadingSpanishMirrors] = useState<boolean>(false);
   const [activeSpanishMirrorUrl, setActiveSpanishMirrorUrl] = useState<string>('');
@@ -263,9 +279,13 @@ export function PlayerModal({
     () => {}
   );
 
-  // HLS quality & resolution state
+  // HLS quality, resolution & audio track state
   const [hlsQualities, setHlsQualities] = useState<Html5QualityOption[]>([]);
   const [selectedHlsLevel, setSelectedHlsLevel] = useState<number>(-1);
+  const [hlsAudioTracks, setHlsAudioTracks] = useState<
+    Array<{ id: number; label: string; lang: string }>
+  >([]);
+  const [selectedAudioTrack, setSelectedAudioTrack] = useState<number>(-1);
   const [detectedQualityLabel, setDetectedQualityLabel] = useState<string>('Máx. calidad');
   const [needsUnmuteTap, setNeedsUnmuteTap] = useState<boolean>(false);
 
@@ -367,6 +387,7 @@ export function PlayerModal({
     setTmdbId(target.id);
     setTitulo(target.titulo);
     setImdbId(target.imdbId || '');
+    setOriginalLanguage(target.itemMeta?.original_language || '');
     setTemporada(target.temporada || 1);
     setEpisodio(target.episodio || 1);
     setEpisodes(target.episodes || []);
@@ -385,6 +406,11 @@ export function PlayerModal({
     setPresetStreams({});
     setAvailableMirrors([]);
     setActiveMirrorId('');
+    setAvailableSubtitles([]);
+    setActiveSubtitleId('');
+    setActiveSubtitleLang('ar');
+    setHlsAudioTracks([]);
+    setSelectedAudioTrack(-1);
     setSpanishMirrors([]);
     setActiveSpanishMirrorUrl('');
     setActiveSpanishMirrorLabel('');
@@ -406,22 +432,33 @@ export function PlayerModal({
     resumeAppliedRef.current = false;
   }, [target, isWatchRoom, defaultProvider]);
 
-  // Resolve IMDb ID for Embed69
+  // Resolve IMDb ID + original_language for Embed69 & strict original-audio extraction
   useEffect(() => {
-    if (!isOpen || !tmdbId || imdbId) return;
+    if (!isOpen || !tmdbId) return;
     let active = true;
-    setImdbLoading(true);
-    resolveImdbId(tipo, tmdbId, apiKey, language)
-      .then((resolved) => {
-        if (active && resolved) setImdbId(resolved);
-      })
-      .finally(() => {
-        if (active) setImdbLoading(false);
-      });
+    if (!imdbId) {
+      setImdbLoading(true);
+      resolveImdbId(tipo, tmdbId, apiKey, language)
+        .then((resolved) => {
+          if (active && resolved) setImdbId(resolved);
+        })
+        .finally(() => {
+          if (active) setImdbLoading(false);
+        });
+    }
+    if (!originalLanguage && apiKey) {
+      tmdbFetch<{ original_language?: string }>(`/${tipo}/${tmdbId}`, {}, apiKey, language)
+        .then((detail) => {
+          if (active && detail?.original_language) {
+            setOriginalLanguage(detail.original_language);
+          }
+        })
+        .catch(() => {});
+    }
     return () => {
       active = false;
     };
-  }, [isOpen, tmdbId, tipo, imdbId, apiKey, language]);
+  }, [isOpen, tmdbId, tipo, imdbId, originalLanguage, apiKey, language]);
 
   // Fetch season episodes if joining a TV room without cached episode pills
   useEffect(() => {
@@ -614,6 +651,8 @@ export function PlayerModal({
     streamHealthyRef.current = false;
     setHlsQualities([]);
     setSelectedHlsLevel(-1);
+    setHlsAudioTracks([]);
+    setSelectedAudioTrack(-1);
     const activeMirrorObj = availableMirrorsRef.current.find((m) => m.id === activeMirrorId);
     setDetectedQualityLabel(
       activeMirrorObj?.qualityLabel
@@ -640,6 +679,50 @@ export function PlayerModal({
       }, 4500);
     }
 
+    const syncOriginalHlsAudio = (hlsInstance: Hls) => {
+      const tracks = hlsInstance.audioTracks || [];
+      if (tracks.length === 0) {
+        setHlsAudioTracks([]);
+        setSelectedAudioTrack(-1);
+        return;
+      }
+      const mapped = tracks.map((t, idx) => ({
+        id: typeof t.id === 'number' ? t.id : idx,
+        label: t.name || t.lang || `Audio ${idx + 1}`,
+        lang: (t.lang || '').toLowerCase(),
+      }));
+      setHlsAudioTracks(mapped);
+
+      if (isDubPreset(activeHtml5Preset.modeKey)) {
+        const esTrack = mapped.find((t) => /\b(es|spa|lat|esp|spanish|castellano)\b/i.test(`${t.lang} ${t.label}`));
+        if (esTrack && hlsInstance.audioTrack !== esTrack.id) {
+          hlsInstance.audioTrack = esTrack.id;
+          setSelectedAudioTrack(esTrack.id);
+        } else {
+          setSelectedAudioTrack(hlsInstance.audioTrack);
+        }
+        return;
+      }
+
+      const normOrig = (originalLanguage || 'en').toLowerCase().split(/[-_]/)[0] || 'en';
+      const scoreTrack = (t: { label: string; lang: string }) => {
+        const text = `${t.lang} ${t.label}`.toLowerCase();
+        if (normOrig === 'en' && /\b(en|eng|english)\b/i.test(text)) return 120;
+        if (normOrig && text.includes(normOrig)) return 120;
+        if (/\b(original|ost)\b/i.test(text)) return 100;
+        if (/\b(hi|hin|hindi|ta|tam|tamil|te|tel|telugu|kn|ml|bn|pa|gu|ur|es|spa|lat)\b/i.test(text) && !text.includes(normOrig)) {
+          return -100;
+        }
+        if (/\b(en|eng|english)\b/i.test(text)) return 20;
+        return 10;
+      };
+      const best = [...mapped].sort((a, b) => scoreTrack(b) - scoreTrack(a))[0];
+      if (best && hlsInstance.audioTrack !== best.id) {
+        hlsInstance.audioTrack = best.id;
+      }
+      setSelectedAudioTrack(best ? best.id : hlsInstance.audioTrack);
+    };
+
     if (isHlsStream(streamUrl) && Hls.isSupported()) {
       const hls = new Hls({
         enableWorker: true,
@@ -655,6 +738,7 @@ export function PlayerModal({
       hls.attachMedia(vid);
 
       hls.on(Hls.Events.MANIFEST_PARSED, (_evt, data) => {
+        syncOriginalHlsAudio(hls);
         const levels = data.levels || [];
         if (levels.length > 0) {
           let bestIdx = 0;
@@ -686,6 +770,10 @@ export function PlayerModal({
             }));
           setHlsQualities(opts);
         }
+      });
+
+      hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => {
+        syncOriginalHlsAudio(hls);
       });
 
       hls.on(Hls.Events.LEVEL_SWITCHED, (_evt, data) => {
@@ -740,6 +828,7 @@ export function PlayerModal({
     serverGroup,
     serverIdx,
     activeHtml5Preset.modeKey,
+    originalLanguage,
     clearStreamWatchdogs,
     hasUntriedMirrorFor,
   ]);
@@ -1364,15 +1453,23 @@ export function PlayerModal({
           season: targetSeason,
           episode: targetEp,
           imdbId,
+          title: titulo,
+          origLang: originalLanguage,
           mode: preset.modeKey,
         });
 
         // Ignore stale response if user already switched server tabs
         if (extractReqSeqRef.current !== reqId) return;
 
+        const subOptions = preset.subtitleEnabled ? workerRes?.subtitleMirrors || [] : [];
+        const resolvedSubLang: 'ar' | 'es' =
+          workerRes?.subtitleLang || (isArabicPresetMode(preset.modeKey) ? 'ar' : 'es');
+        const nextSubUrl = preset.subtitleEnabled
+          ? subOptions[0]?.url || workerRes?.subtitleUrl || ''
+          : '';
+
         const cleanExtractedVideo = sanitizeDirectStreamUrl(workerRes?.videoUrl || '');
         if (workerRes && workerRes.status === 'ready' && cleanExtractedVideo) {
-          const nextSub = preset.subtitleEnabled ? workerRes.subtitleUrl : '';
           const sanitizedMirrors = (workerRes.mirrors || [])
             .map((m) => ({ ...m, videoUrl: sanitizeDirectStreamUrl(m.videoUrl) }))
             .filter((m) => Boolean(m.videoUrl));
@@ -1384,9 +1481,9 @@ export function PlayerModal({
                     id: `${preset.modeKey}-primary`,
                     label: workerRes.sourceName || preset.shortLabel,
                     videoUrl: cleanExtractedVideo,
-                    subtitleUrl: nextSub,
+                    subtitleUrl: nextSubUrl,
                     sourceName: workerRes.sourceName || 'Extractor HTML5',
-                    lang: isDubPreset(preset.modeKey) ? 'ES' : preset.trackLang.toUpperCase(),
+                    lang: isDubPreset(preset.modeKey) ? 'ES' : resolvedSubLang.toUpperCase(),
                   },
                 ];
           const primaryMirror = finalMirrors[0];
@@ -1396,18 +1493,28 @@ export function PlayerModal({
           setEmbedSubLangOverride('');
           setAvailableMirrors(finalMirrors);
           setActiveMirrorId(primaryMirror.id);
+          setAvailableSubtitles(subOptions);
+          setActiveSubtitleId(subOptions[0]?.id || '');
+          setActiveSubtitleLang(resolvedSubLang);
           setActiveDirectUrl(cleanExtractedVideo);
-          setActiveSubtitleUrl(nextSub);
+          setActiveSubtitleUrl(nextSubUrl);
           setDirectUrlInput(cleanExtractedVideo);
-          setSubtitleUrlInput(nextSub);
+          setSubtitleUrlInput(nextSubUrl);
           setPresetStreams((prev) => ({
             ...prev,
             [preset.serverIdx]: {
               videoUrl: cleanExtractedVideo,
-              subtitleUrl: nextSub,
+              subtitleUrl: nextSubUrl,
+              subtitleLang: resolvedSubLang,
+              subtitleMirrors: subOptions,
               mirrors: finalMirrors,
             },
           }));
+          if (workerRes.subtitleFallbackUsed && isArabicPresetMode(preset.modeKey)) {
+            setAutoFallbackNotice(
+              'No había subtítulos en árabe para este título; se cargó Español como respaldo.'
+            );
+          }
           resumeAppliedRef.current = false;
 
           broadcastRoomUpdate({
@@ -1418,7 +1525,7 @@ export function PlayerModal({
             serverIdx: preset.serverIdx,
             serverLabel: preset.nombre,
             serverUrl: cleanExtractedVideo,
-            subtitleUrl: nextSub,
+            subtitleUrl: nextSubUrl,
             season: targetSeason,
             episode: targetEp,
           });
@@ -1427,10 +1534,12 @@ export function PlayerModal({
 
         setAvailableMirrors([]);
         setActiveMirrorId('');
-        const autoSub = preset.subtitleEnabled ? workerRes?.subtitleUrl || '' : '';
-        if (autoSub) {
-          setActiveSubtitleUrl(autoSub);
-          setSubtitleUrlInput(autoSub);
+        setAvailableSubtitles(subOptions);
+        setActiveSubtitleId(subOptions[0]?.id || '');
+        setActiveSubtitleLang(resolvedSubLang);
+        if (nextSubUrl) {
+          setActiveSubtitleUrl(nextSubUrl);
+          setSubtitleUrlInput(nextSubUrl);
         }
 
         if (opts.allowFallback && preset.modeKey !== 'sub-ar-pro') {
@@ -1475,7 +1584,7 @@ export function PlayerModal({
             serverIdx: loc.serverIdx,
             serverLabel: loc.provider.nombre,
             serverUrl: fallbackUrl,
-            subtitleUrl: autoSub,
+            subtitleUrl: nextSubUrl,
             season: targetSeason,
             episode: targetEp,
           });
@@ -1626,7 +1735,11 @@ export function PlayerModal({
     if (cleanCached) {
       const nextSub = preset.subtitleEnabled ? cached.subtitleUrl : '';
       const cachedMirrors = cached.mirrors || [];
+      const cachedSubs = preset.subtitleEnabled ? cached.subtitleMirrors || [] : [];
       setAvailableMirrors(cachedMirrors);
+      setAvailableSubtitles(cachedSubs);
+      setActiveSubtitleId(cachedSubs[0]?.id || '');
+      setActiveSubtitleLang(cached.subtitleLang || (isArabicPresetMode(preset.modeKey) ? 'ar' : 'es'));
       const matched = cachedMirrors.find(
         (m) => sanitizeDirectStreamUrl(m.videoUrl) === cleanCached
       );
@@ -1650,11 +1763,28 @@ export function PlayerModal({
 
     setAvailableMirrors([]);
     setActiveMirrorId('');
+    setAvailableSubtitles([]);
+    setActiveSubtitleId('');
     setActiveSpanishMirrorUrl('');
     setActiveSpanishMirrorLabel('');
     setActiveDirectUrl('');
     autoExtractKeyRef.current = `${tmdbId}_${tipo}_${temporada}_${episodio}_${preset.serverIdx}_${imdbId}_${roomId || 'solo'}`;
     await extractHtml5Preset(preset.serverIdx, { allowFallback: true });
+  };
+
+  const handleSelectHtml5Subtitle = (sub: Html5SubtitleOption) => {
+    const cleanSub = sanitizeHttpUrl(sub.url);
+    if (!cleanSub) return;
+    setActiveSubtitleId(sub.id);
+    setActiveSubtitleLang(sub.lang);
+    setActiveSubtitleUrl(cleanSub);
+    setSubtitleUrlInput(cleanSub);
+    broadcastRoomUpdate({
+      isPlaying,
+      positionSeconds: displayClockSecRef.current,
+      durationSeconds,
+      subtitleUrl: cleanSub,
+    });
   };
 
   const handleSelectHtml5Mirror = (mirror: Html5MirrorOption) => {
@@ -2186,11 +2316,21 @@ export function PlayerModal({
                 >
                   {resolvedTrackSrc && activeHtml5Preset.subtitleEnabled && (
                     <track
-                      key={`${activeHtml5Preset.id}_${resolvedTrackSrc}`}
+                      key={`${activeHtml5Preset.id}_${activeSubtitleId}_${resolvedTrackSrc}`}
                       kind="subtitles"
                       src={resolvedTrackSrc}
-                      srcLang={activeHtml5Preset.trackLang}
-                      label={activeHtml5Preset.trackLabel}
+                      srcLang={activeHtml5Preset.modeKey === 'sub-es' ? 'es' : activeSubtitleLang}
+                      label={
+                        activeHtml5Preset.modeKey === 'sub-es'
+                          ? 'Español'
+                          : activeSubtitleLang === 'ar'
+                            ? 'العربية (Árabe)'
+                            : 'Español (Respaldo)'
+                      }
+                      onError={() => {
+                        const nextSub = availableSubtitles.find((s) => s.id !== activeSubtitleId);
+                        if (nextSub) handleSelectHtml5Subtitle(nextSub);
+                      }}
                       default
                     />
                   )}
@@ -2347,6 +2487,27 @@ export function PlayerModal({
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5">
+                {hlsAudioTracks.length > 1 && serverGroup === 'direct' && (
+                  <select
+                    aria-label="Idioma de audio"
+                    value={selectedAudioTrack}
+                    onChange={(e) => {
+                      const trackId = Number(e.target.value);
+                      setSelectedAudioTrack(trackId);
+                      if (hlsRef.current) {
+                        hlsRef.current.audioTrack = trackId;
+                      }
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-zinc-900 border border-white/15 text-xs text-white font-semibold focus:outline-none"
+                  >
+                    {hlsAudioTracks.map((tr) => (
+                      <option key={tr.id} value={tr.id}>
+                        Audio: {tr.label}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
                 {hlsQualities.length > 0 && serverGroup === 'direct' && (
                   <select
                     aria-label="Calidad de vídeo"
@@ -2519,6 +2680,32 @@ export function PlayerModal({
                       );
                     })}
                   </div>
+                  {activeHtml5Preset.subtitleEnabled && availableSubtitles.length > 0 && (
+                    <div className="pt-2 border-t border-white/10 flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] font-semibold text-zinc-300 mr-1">
+                        {activeSubtitleLang === 'ar'
+                          ? 'Subtítulos Árabes:'
+                          : 'Subtítulos Español (respaldo):'}
+                      </span>
+                      {availableSubtitles.map((sub) => {
+                        const isActiveSub = activeSubtitleId === sub.id;
+                        return (
+                          <button
+                            key={sub.id}
+                            type="button"
+                            onClick={() => handleSelectHtml5Subtitle(sub)}
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
+                              isActiveSub
+                                ? 'bg-white text-black border-white'
+                                : 'bg-[#171923] hover:bg-[#222637] border-white/10 text-zinc-200'
+                            }`}
+                          >
+                            {sub.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
 

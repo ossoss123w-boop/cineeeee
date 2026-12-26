@@ -9,8 +9,13 @@ import {
   convertSrtTextToVtt,
   decryptVidnestEnvelope,
   decryptVidrockToken,
+  extractFirstSubtitleFromZip,
   extractMediaLinksFromText,
   handleApiRequest,
+  inspectAndNormalizeAudioManifest,
+  isAllowedOriginalAudioLabel,
+  isContaminatedIndianStreamUrl,
+  isIndianOrForeignDubLabel,
   normalizeStreamDedupKey,
   parseMaxM3u8Height,
   rankExtractedStreams,
@@ -371,4 +376,84 @@ test('PC arrow keys are never hijacked as PS4/TV mode while Smart TV remotes and
     false
   );
 });
+
+test('strict original-audio filters block Indian/foreign dubs, normalize HLS multi-audio DEFAULT=YES, and unzip .srt archives', async () => {
+  // 1. Language label filtering
+  assert.equal(isIndianOrForeignDubLabel('Hindi', 'en'), true);
+  assert.equal(isIndianOrForeignDubLabel('Tamil', 'en'), true);
+  assert.equal(isIndianOrForeignDubLabel('English', 'en'), false);
+  assert.equal(isIndianOrForeignDubLabel('Korean', 'ko'), false);
+  assert.equal(isIndianOrForeignDubLabel('Hindi', 'ko'), true);
+
+  assert.equal(isAllowedOriginalAudioLabel('English', 'en'), true);
+  assert.equal(isAllowedOriginalAudioLabel('Hindi', 'en'), false);
+  assert.equal(isAllowedOriginalAudioLabel('Korean', 'ko'), true);
+  assert.equal(isAllowedOriginalAudioLabel('OST', 'ko'), true);
+  assert.equal(isAllowedOriginalAudioLabel('Tamil', 'ko'), false);
+
+  assert.equal(
+    isContaminatedIndianStreamUrl('https://img1.fcxmb.com/hls_mps/8272005f54/720/index_266.m3u8'),
+    true
+  );
+  assert.equal(
+    isContaminatedIndianStreamUrl('https://cdn2.ngcloud.app/movie/abc/master.m3u8'),
+    false
+  );
+
+  // 2. Reject Hindi-only HLS manifest
+  const hindiOnlyMaster = [
+    '#EXTM3U',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Hindi",LANGUAGE="hi",DEFAULT=YES,AUTOSELECT=YES,URI="hi.m3u8"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO="aud"',
+    'video.m3u8',
+  ].join('\n');
+  assert.equal(inspectAndNormalizeAudioManifest(hindiOnlyMaster, 'en').rejectedForeignOnly, true);
+
+  // 3. Multi-audio HLS manifest promotes original language track to DEFAULT=YES
+  const multiAudioMaster = [
+    '#EXTM3U',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Hindi",LANGUAGE="hi",DEFAULT=YES,AUTOSELECT=YES,URI="hi.m3u8"',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",LANGUAGE="en",DEFAULT=NO,AUTOSELECT=NO,URI="en.m3u8"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=4000000,AUDIO="aud"',
+    '1080p.m3u8',
+  ].join('\n');
+  const normRes = inspectAndNormalizeAudioManifest(multiAudioMaster, 'en');
+  assert.equal(normRes.rejectedForeignOnly, false);
+  assert.ok(normRes.rewrittenManifest.includes('NAME="Hindi",LANGUAGE="hi",DEFAULT=NO,AUTOSELECT=NO'));
+  assert.ok(normRes.rewrittenManifest.includes('NAME="English",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES'));
+
+  // 4. Minimal stored PKZIP subtitle extraction
+  const fileName = new TextEncoder().encode('movie-ar.srt');
+  const srtContent = new TextEncoder().encode('1\n00:00:01,000 --> 00:00:03,000\nمرحبا\n');
+  const localHeaderSize = 30 + fileName.length;
+  const cdOffset = localHeaderSize + srtContent.length;
+  const cdSize = 46 + fileName.length;
+  const totalSize = cdOffset + cdSize + 22;
+  const zip = new Uint8Array(totalSize);
+  const dv = new DataView(zip.buffer);
+  // Local file header
+  dv.setUint32(0, 0x04034b50, true);
+  dv.setUint16(26, fileName.length, true);
+  zip.set(fileName, 30);
+  zip.set(srtContent, localHeaderSize);
+  // Central directory header
+  dv.setUint32(cdOffset, 0x02014b50, true);
+  dv.setUint32(cdOffset + 20, srtContent.length, true);
+  dv.setUint32(cdOffset + 24, srtContent.length, true);
+  dv.setUint16(cdOffset + 28, fileName.length, true);
+  dv.setUint32(cdOffset + 42, 0, true);
+  zip.set(fileName, cdOffset + 46);
+  // End of central directory
+  const eocdOffset = cdOffset + cdSize;
+  dv.setUint32(eocdOffset, 0x06054b50, true);
+  dv.setUint16(eocdOffset + 8, 1, true);
+  dv.setUint16(eocdOffset + 10, 1, true);
+  dv.setUint32(eocdOffset + 12, cdSize, true);
+  dv.setUint32(eocdOffset + 16, cdOffset, true);
+
+  const unzipped = await extractFirstSubtitleFromZip(zip);
+  assert.ok(unzipped);
+  assert.ok(new TextDecoder().decode(unzipped).includes('مرحبا'));
+});
+
 

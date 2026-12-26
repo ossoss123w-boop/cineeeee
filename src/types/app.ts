@@ -210,6 +210,14 @@ export interface Html5MirrorOption {
   directAccess?: boolean;
 }
 
+export interface Html5SubtitleOption {
+  id: string;
+  label: string;
+  lang: 'ar' | 'es';
+  url: string;
+  sourceName?: string;
+}
+
 export interface SpanishMirrorOption {
   id: string;
   label: string;

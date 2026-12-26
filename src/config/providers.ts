@@ -2,6 +2,7 @@ import type {
   Html5MirrorOption,
   Html5ModeKey,
   Html5PresetConfig,
+  Html5SubtitleOption,
   MediaType,
   ProviderConfig,
   ServerGroup,
@@ -114,7 +115,7 @@ export const HTML5_PRESETS: Html5PresetConfig[] = [
     trackLabel: 'العربية (Árabe)',
     subtitleEnabled: true,
     qualityBadge: 'Máx. calidad (4K/1080p)',
-    description: 'Hasta 10 espejos 4K/1080p en paralelo, carga rápida y cambio automático sin anuncios.',
+    description: 'Audio original verificado + múltiples fuentes de subtítulos árabes sin anuncios.',
   },
 ];
 
@@ -127,6 +128,9 @@ export interface Html5ExtractionResponse {
   mode: Html5ModeKey;
   videoUrl: string;
   subtitleUrl: string;
+  subtitleLang?: 'ar' | 'es';
+  subtitleFallbackUsed?: boolean;
+  subtitleMirrors?: Html5SubtitleOption[];
   qualityLabel: string;
   sourceName: string;
   fallbackProviderId: string;
@@ -139,6 +143,8 @@ export async function resolveWorkerHtml5Source(params: {
   season: number;
   episode: number;
   imdbId?: string;
+  title?: string;
+  origLang?: string;
   mode: Html5ModeKey;
 }): Promise<Html5ExtractionResponse | null> {
   if (!params.tmdbId) return null;
@@ -155,6 +161,8 @@ export async function resolveWorkerHtml5Source(params: {
     url.searchParams.set('e', String(params.episode));
     url.searchParams.set('mode', params.mode);
     if (params.imdbId) url.searchParams.set('imdb', params.imdbId);
+    if (params.title) url.searchParams.set('title', params.title.slice(0, 120));
+    if (params.origLang) url.searchParams.set('origLang', params.origLang.slice(0, 12));
     const res = await fetch(url.toString());
     if (!res.ok) return null;
     const data = (await res.json()) as Partial<Html5ExtractionResponse>;
@@ -178,11 +186,25 @@ export async function resolveWorkerHtml5Source(params: {
       }))
       .filter((m) => Boolean(m.videoUrl));
 
+    const rawSubs = Array.isArray(data.subtitleMirrors) ? data.subtitleMirrors : [];
+    const subtitleMirrors: Html5SubtitleOption[] = rawSubs
+      .map((s, idx) => ({
+        id: typeof s?.id === 'string' && s.id ? s.id : `sub-${idx}`,
+        label: typeof s?.label === 'string' && s.label ? s.label : `Subtítulo ${idx + 1}`,
+        lang: (s?.lang === 'es' ? 'es' : 'ar') as 'ar' | 'es',
+        url: sanitizeHttpUrl(s?.url || ''),
+        sourceName: typeof s?.sourceName === 'string' ? s.sourceName : undefined,
+      }))
+      .filter((s) => Boolean(s.url));
+
     return {
       status: data.status === 'ready' && videoUrl ? 'ready' : 'embed_fallback',
       mode: params.mode,
       videoUrl,
       subtitleUrl,
+      subtitleLang: data.subtitleLang === 'es' ? 'es' : 'ar',
+      subtitleFallbackUsed: Boolean(data.subtitleFallbackUsed),
+      subtitleMirrors,
       qualityLabel: data.qualityLabel || 'Máx. calidad',
       sourceName: data.sourceName || 'Extractor HTML5',
       fallbackProviderId:
