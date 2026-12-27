@@ -11,6 +11,7 @@ import { HomeView } from './components/HomeView';
 import { IntroOverlay } from './components/IntroOverlay';
 import { Navbar } from './components/Navbar';
 import { PlayerModal } from './components/PlayerModal';
+import { PremiumModal } from './components/PremiumModal';
 import { SearchModal } from './components/SearchModal';
 import { VirtualKeyboardModal } from './components/VirtualKeyboardModal';
 import { WatchLobbyModal } from './components/WatchLobbyModal';
@@ -40,6 +41,11 @@ import {
   subscribeWatchHistory,
   upsertWatchHistory,
 } from './services/firestoreService';
+import {
+  isMembershipActive,
+  isOwnerAccount,
+  subscribeVipMembership,
+} from './services/vipService';
 import type {
   EpisodeSummary,
   FriendRequestDoc,
@@ -51,6 +57,7 @@ import type {
   ServerGroup,
   UserProfile,
   ViewName,
+  VipMembershipDoc,
   WatchHistoryItem,
 } from './types/app';
 import { generateRoomCode, translateFirebaseError } from './utils/security';
@@ -181,6 +188,7 @@ export default function App() {
   const [libraryTab, setLibraryTab] = useState<LibraryTab>('mylist');
   const [searchOpen, setSearchOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
+  const [premiumOpen, setPremiumOpen] = useState(false);
   const [watchLobbyOpen, setWatchLobbyOpen] = useState(false);
 
   // Silent defaults (no visible settings UI)
@@ -198,9 +206,12 @@ export default function App() {
     () => localStorage.getItem(LOCAL_STORAGE_KEYS.CLEAN_MODE) !== 'false'
   );
 
-  // Auth & Profile
+  // Auth, Profile & VIP Access
   const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [vipMembership, setVipMembership] = useState<VipMembershipDoc | null>(null);
+  const [vipLoading, setVipLoading] = useState<boolean>(false);
+  const [ownerFreePreview, setOwnerFreePreview] = useState<boolean>(false);
   const [friendRequests, setFriendRequests] = useState<FriendRequestDoc[]>([]);
   const pendingUsernameRef = useRef<string | undefined>(undefined);
 
@@ -384,6 +395,9 @@ export default function App() {
       setUser(nextUser);
       if (!nextUser) {
         setProfile(null);
+        setVipMembership(null);
+        setVipLoading(false);
+        setOwnerFreePreview(false);
         setFriendRequests([]);
         setFavorites(readLocalArray<SavedMediaItem>(LOCAL_STORAGE_KEYS.FAVORITES));
         setMylist(readLocalArray<SavedMediaItem>(LOCAL_STORAGE_KEYS.MY_LIST));
@@ -400,13 +414,28 @@ export default function App() {
 
   // Attach Firestore subscriptions ONLY when user is authenticated AND emailVerified
   useEffect(() => {
-    if (!user || !user.emailVerified) return;
+    if (!user || !user.emailVerified) {
+      setVipMembership(null);
+      setVipLoading(false);
+      return;
+    }
 
+    setVipLoading(true);
     const unsubFav = subscribeSavedCollection(user.uid, 'favorites', setFavorites);
     const unsubList = subscribeSavedCollection(user.uid, 'mylist', setMylist);
     const unsubWish = subscribeSavedCollection(user.uid, 'watchlist', setWatchlist);
     const unsubHist = subscribeWatchHistory(user.uid, setHistory);
     const unsubFriends = subscribeFriendRequests(user.uid, setFriendRequests);
+    const unsubVip = subscribeVipMembership(
+      user.uid,
+      (docData) => {
+        setVipMembership(docData);
+        setVipLoading(false);
+      },
+      () => {
+        setVipLoading(false);
+      }
+    );
 
     return () => {
       unsubFav();
@@ -414,8 +443,27 @@ export default function App() {
       unsubWish();
       unsubHist();
       unsubFriends();
+      unsubVip();
     };
   }, [user, user?.emailVerified]);
+
+  const isOwner = useMemo(() => isOwnerAccount(user), [user]);
+  const hasVipAccess = useMemo(
+    () => (isOwner && !ownerFreePreview) || (isMembershipActive(vipMembership) && !ownerFreePreview),
+    [isOwner, ownerFreePreview, vipMembership]
+  );
+
+  const handleToggleOwnerFreePreview = useCallback(
+    (enabled: boolean) => {
+      if (!isOwnerAccount(user)) return;
+      setOwnerFreePreview(enabled);
+      notify(
+        enabled ? 'Vista de usuario gratuito activada' : 'Acceso Propietario Ilimitado restaurado',
+        enabled ? 'warning' : 'success'
+      );
+    },
+    [user, notify]
+  );
 
   // Fetch Home TMDB rows
   const loadHomeData = useCallback(async () => {
@@ -501,16 +549,17 @@ export default function App() {
       const tag = (document.activeElement?.tagName || '').toLowerCase();
       const typing = tag === 'input' || tag === 'textarea' || tag === 'select';
       if (e.key === 'Escape') {
-        if (playerTarget || activeWatchRoomId) {
+        if (premiumOpen) setPremiumOpen(false);
+        else if (authOpen) setAuthOpen(false);
+        else if (playerTarget || activeWatchRoomId) {
           setPlayerTarget(null);
           setActiveWatchRoomId(null);
           pushAppUrl(buildViewPath(activeView));
-        } else if (authOpen) setAuthOpen(false);
-        else if (detailTarget) setDetailTarget(null);
+        } else if (detailTarget) setDetailTarget(null);
         else if (searchOpen) setSearchOpen(false);
         else if (watchLobbyOpen) setWatchLobbyOpen(false);
       } else if (!typing && (e.key === '/' || e.key.toLowerCase() === 'q')) {
-        if (!playerTarget && !activeWatchRoomId) {
+        if (!playerTarget && !activeWatchRoomId && !premiumOpen) {
           e.preventDefault();
           setSearchOpen(true);
         }
@@ -518,7 +567,7 @@ export default function App() {
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [playerTarget, activeWatchRoomId, activeView, authOpen, detailTarget, searchOpen, watchLobbyOpen]);
+  }, [playerTarget, activeWatchRoomId, activeView, authOpen, premiumOpen, detailTarget, searchOpen, watchLobbyOpen]);
 
   // Register unified PS4 Circle / Smart TV Back handler across the entire app
   useEffect(() => {
@@ -530,6 +579,10 @@ export default function App() {
       }
       if (authOpen) {
         setAuthOpen(false);
+        return true;
+      }
+      if (premiumOpen) {
+        setPremiumOpen(false);
         return true;
       }
       if (detailTarget) {
@@ -560,6 +613,7 @@ export default function App() {
   }, [
     setBackHandler,
     authOpen,
+    premiumOpen,
     detailTarget,
     watchLobbyOpen,
     searchOpen,
@@ -982,6 +1036,9 @@ export default function App() {
           pendingFriendsCount={pendingIncomingCount}
           user={user}
           profile={profile}
+          hasVipAccess={hasVipAccess}
+          isOwner={isOwner}
+          onOpenPremium={() => setPremiumOpen(true)}
         />
 
         {user && !user.emailVerified && (
@@ -1148,12 +1205,26 @@ export default function App() {
           </div>
         )}
 
+        <PremiumModal
+          isOpen={premiumOpen}
+          user={user}
+          membership={vipMembership}
+          ownerFreePreview={ownerFreePreview}
+          onToggleOwnerFreePreview={handleToggleOwnerFreePreview}
+          onClose={() => setPremiumOpen(false)}
+          onOpenAuth={() => setAuthOpen(true)}
+          onNotify={notify}
+        />
+
         {(playerTarget || (activeWatchRoomId && user?.emailVerified)) && (
           <PlayerModal
             target={playerTarget}
             roomId={activeWatchRoomId}
             user={user}
             profile={profile}
+            canPlay={hasVipAccess}
+            vipLoading={vipLoading}
+            onOpenPremium={() => setPremiumOpen(true)}
             apiKey={apiKey}
             language={tmdbLang}
             defaultProvider={defaultProvider}

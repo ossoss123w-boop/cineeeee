@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { User } from 'firebase/auth';
-import { LogOut, Menu, Search, Tv, Users, X } from 'lucide-react';
+import { Crown, LogOut, Menu, Search, Tv, Users, X } from 'lucide-react';
 import spiderImgUrl from '../assets/images/by_monta_spider_icon_1795906724322.jpg';
 import type { UserProfile, ViewName } from '../types/app';
 import { AvatarImage } from './DefaultAvatar';
@@ -18,6 +18,9 @@ interface NavbarProps {
   pendingFriendsCount: number;
   user: User | null;
   profile: UserProfile | null;
+  hasVipAccess: boolean;
+  isOwner: boolean;
+  onOpenPremium: () => void;
 }
 
 export function Navbar({
@@ -33,6 +36,9 @@ export function Navbar({
   pendingFriendsCount,
   user,
   profile,
+  hasVipAccess,
+  isOwner,
+  onOpenPremium,
 }: NavbarProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
 
@@ -120,6 +126,20 @@ export function Navbar({
 
         {/* Right Controls */}
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenPremium}
+            aria-label="Abrir planes Premium y códigos VIP"
+            className={`hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-extrabold tracking-wide transition-colors whitespace-nowrap shrink-0 border ${
+              hasVipAccess
+                ? 'bg-amber-400/15 hover:bg-amber-400/25 border-amber-400/50 text-amber-300'
+                : 'bg-amber-400 hover:bg-amber-300 border-amber-300 text-black'
+            }`}
+          >
+            <Crown className="w-3.5 h-3.5 shrink-0" />
+            <span>{isOwner ? 'ADMIN VIP' : hasVipAccess ? 'VIP ACTIVO' : 'PREMIUM'}</span>
+          </button>
+
           <button
             type="button"
             onClick={onOpenSearch}
@@ -241,6 +261,21 @@ export function Navbar({
               </button>
             );
           })}
+          <button
+            type="button"
+            onClick={() => {
+              setMobileOpen(false);
+              onOpenPremium();
+            }}
+            className={`px-3 py-2.5 rounded-xl text-xs font-extrabold flex items-center justify-center gap-1.5 border ${
+              hasVipAccess
+                ? 'bg-amber-400/15 border-amber-400/45 text-amber-300'
+                : 'bg-amber-400 border-amber-300 text-black'
+            }`}
+          >
+            <Crown className="w-3.5 h-3.5" />
+            <span>{isOwner ? 'ADMIN VIP' : hasVipAccess ? 'VIP ACTIVO' : 'PREMIUM'}</span>
+          </button>
           <button
             type="button"
             onClick={() => {

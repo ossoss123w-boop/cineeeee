@@ -24,6 +24,14 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
+    function isAdmin() {
+      return isSignedIn() && request.auth.token.email == 'ossoss123w@gmail.com';
+    }
+
+    function isValidVipCode(code) {
+      return code is string && code.size() >= 10 && code.size() <= 24 && code.matches('^MONTA-[A-Z0-9]{4}-[A-Z0-9]{4}$');
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -228,6 +236,49 @@ service cloud.firestore {
         && isValidHttpOrEmpty(data.senderPhoto)
         && data.text is string && data.text.size() >= 1 && data.text.size() <= 1000
         && data.createdAt is timestamp;
+    }
+
+    function isValidVipCodeDoc(data, code) {
+      return data.keys().hasAll(['code', 'plan', 'durationDays', 'note', 'maxUses', 'usedCount', 'active', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'plan', 'durationDays', 'note', 'maxUses', 'usedCount', 'active', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.code is string && data.code == code && isValidVipCode(data.code)
+        && data.plan in ['fan', 'mega']
+        && data.durationDays in [0, 30, 365]
+        && data.note is string && data.note.size() <= 80
+        && data.maxUses is number && data.maxUses >= 1 && data.maxUses <= 500
+        && data.usedCount is number && data.usedCount >= 0 && data.usedCount <= data.maxUses
+        && data.active is bool
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVipRedemption(data, redemptionId) {
+      return data.keys().hasAll(['code', 'uid', 'plan', 'durationDays', 'redeemedAt'])
+        && data.keys().hasOnly(['code', 'uid', 'plan', 'durationDays', 'redeemedAt'])
+        && isValidVipCode(data.code)
+        && data.uid is string && data.uid == request.auth.uid && data.uid.size() >= 1 && data.uid.size() <= 128
+        && redemptionId == data.code + '__' + data.uid
+        && data.plan in ['fan', 'mega']
+        && data.durationDays in [0, 30, 365]
+        && data.redeemedAt is timestamp;
+    }
+
+    function isValidVipMembership(data, uid) {
+      return data.keys().hasAll(['uid', 'plan', 'codeUsed', 'durationDays', 'isPermanent', 'expiresAtMs', 'activatedAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'plan', 'codeUsed', 'durationDays', 'isPermanent', 'expiresAtMs', 'activatedAt', 'updatedAt'])
+        && data.uid is string && data.uid == uid && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.plan in ['fan', 'mega']
+        && isValidVipCode(data.codeUsed)
+        && data.durationDays in [0, 30, 365]
+        && data.isPermanent is bool
+        && data.expiresAtMs is number && data.expiresAtMs >= 0
+        && (
+          (data.durationDays == 0 && data.isPermanent == true && data.expiresAtMs == 0) ||
+          (data.durationDays > 0 && data.isPermanent == false && data.expiresAtMs > 0)
+        )
+        && data.activatedAt is timestamp
+        && data.updatedAt is timestamp;
     }
 
     // 4. Collection Rules
@@ -438,6 +489,102 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/watchRooms/$(roomId));
         allow update, delete: if false;
       }
+    }
+
+    match /vipCodes/{code} {
+      allow get: if isSignedIn() && isValidVipCode(code) && (isAdmin() || resource == null || resource.data.active == true);
+      allow list: if isAdmin() && request.query.limit <= 100;
+      allow create: if isAdmin() && isValidVipCode(code)
+        && isValidVipCodeDoc(incoming(), code)
+        && incoming().createdByUid == request.auth.uid
+        && incoming().usedCount == 0
+        && incoming().active == true
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidVipCode(code)
+        && isValidVipCodeDoc(incoming(), code)
+        && incoming().code == existing().code
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['active', 'note', 'maxUses', 'plan', 'durationDays', 'updatedAt'])) ||
+          (
+            existing().active == true
+            && existing().usedCount < existing().maxUses
+            && incoming().usedCount == existing().usedCount + 1
+            && incoming().diff(existing()).affectedKeys().hasOnly(['usedCount', 'updatedAt'])
+            && existsAfter(/databases/$(database)/documents/vipRedemptions/$(code + '__' + request.auth.uid))
+            && existsAfter(/databases/$(database)/documents/vipMemberships/$(request.auth.uid))
+          )
+        );
+      allow delete: if isAdmin() && isValidVipCode(code);
+    }
+
+    match /vipRedemptions/{redemptionId} {
+      allow get: if isSignedIn() && isValidId(redemptionId)
+        && (isAdmin() || resource == null || resource.data.uid == request.auth.uid);
+      allow list: if isAdmin() && request.query.limit <= 100;
+      allow create: if isSignedIn() && isValidId(redemptionId)
+        && isValidVipRedemption(incoming(), redemptionId)
+        && incoming().redeemedAt == request.time
+        && exists(/databases/$(database)/documents/vipCodes/$(incoming().code))
+        && get(/databases/$(database)/documents/vipCodes/$(incoming().code)).data.active == true
+        && get(/databases/$(database)/documents/vipCodes/$(incoming().code)).data.usedCount < get(/databases/$(database)/documents/vipCodes/$(incoming().code)).data.maxUses
+        && get(/databases/$(database)/documents/vipCodes/$(incoming().code)).data.plan == incoming().plan
+        && get(/databases/$(database)/documents/vipCodes/$(incoming().code)).data.durationDays == incoming().durationDays
+        && getAfter(/databases/$(database)/documents/vipCodes/$(incoming().code)).data.usedCount == get(/databases/$(database)/documents/vipCodes/$(incoming().code)).data.usedCount + 1;
+      allow update, delete: if false;
+    }
+
+    match /vipMemberships/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin() && request.query.limit <= 100;
+      allow create: if isValidId(uid)
+        && isValidVipMembership(incoming(), uid)
+        && incoming().activatedAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            isOwner(uid)
+            && existsAfter(/databases/$(database)/documents/vipRedemptions/$(incoming().codeUsed + '__' + uid))
+            && getAfter(/databases/$(database)/documents/vipRedemptions/$(incoming().codeUsed + '__' + uid)).data.uid == uid
+            && getAfter(/databases/$(database)/documents/vipRedemptions/$(incoming().codeUsed + '__' + uid)).data.plan == incoming().plan
+            && getAfter(/databases/$(database)/documents/vipRedemptions/$(incoming().codeUsed + '__' + uid)).data.durationDays == incoming().durationDays
+            && (
+              incoming().durationDays == 0 ||
+              (
+                incoming().expiresAtMs > request.time.toMillis() &&
+                incoming().expiresAtMs <= request.time.toMillis() + (incoming().durationDays * 86400000 + 300000)
+              )
+            )
+          )
+        );
+      allow update: if isValidId(uid)
+        && isValidVipMembership(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().activatedAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['plan', 'codeUsed', 'durationDays', 'isPermanent', 'expiresAtMs', 'activatedAt', 'updatedAt'])
+        && (
+          isAdmin() ||
+          (
+            isOwner(uid)
+            && existsAfter(/databases/$(database)/documents/vipRedemptions/$(incoming().codeUsed + '__' + uid))
+            && getAfter(/databases/$(database)/documents/vipRedemptions/$(incoming().codeUsed + '__' + uid)).data.uid == uid
+            && getAfter(/databases/$(database)/documents/vipRedemptions/$(incoming().codeUsed + '__' + uid)).data.plan == incoming().plan
+            && getAfter(/databases/$(database)/documents/vipRedemptions/$(incoming().codeUsed + '__' + uid)).data.durationDays == incoming().durationDays
+            && (
+              incoming().durationDays == 0 ||
+              (
+                incoming().expiresAtMs > request.time.toMillis() &&
+                incoming().expiresAtMs <= request.time.toMillis() + (incoming().durationDays * 86400000 + 300000)
+              )
+            )
+          )
+        );
+      allow delete: if isAdmin() && isValidId(uid);
     }
   }
 }

@@ -3,6 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { HTML5_PRESETS, PROVEEDORES, getHtml5PresetByIdx, resolveProviderUrl } from '../src/config/providers.ts';
 import { isSmartTvUserAgent, shouldInterceptArrowForTv } from '../src/context/TvNavigationContext.tsx';
+import {
+  generateVipCodeString,
+  isMembershipActive,
+  isValidVipCodeFormat,
+  normalizeVipCode,
+} from '../src/services/vipService.ts';
 import { sanitizeHttpUrl, sortedPairId, isValidUsername } from '../src/utils/security.ts';
 import {
   assertSafePublicHttpUrl,
@@ -52,21 +58,22 @@ test('sanitizeHttpUrl strictly allows http/https and blocks javascript: and data
   assert.equal(sanitizeHttpUrl('   '), '');
 });
 
-test('dubbed providers contain strictly verified Spanish sources (Embed69 + Vimeus) and 4 VO/SUB providers', () => {
+test('dubbed providers contain strictly verified Spanish sources (Embed69 + Vimeus + Xupalace) and 4 VO/SUB providers', () => {
   const dub = PROVEEDORES.filter((p) => p.category === 'dub');
   const sub = PROVEEDORES.filter((p) => p.category === 'sub');
-  assert.equal(dub.length, 2);
+  assert.equal(dub.length, 3);
   assert.equal(sub.length, 4);
 
   assert.deepEqual(
     dub.map((p) => p.id),
-    ['embed69-es', 'vimeus-es']
+    ['embed69-es', 'vimeus-es', 'xupalace-es']
   );
 
   const movieUrls = PROVEEDORES.map((p) => resolveProviderUrl(p, 'movie', 550, 1, 1, 'tt0137523'));
   assert.deepEqual(movieUrls, [
     'https://embed69.org/f/tt0137523',
     'https://vimeus.net/e/movie?tmdb=550',
+    'https://xupalace.org/f/tt0137523',
     'https://vidsrc.sh/embed/movie?tmdb=550&ds_lang=es',
     'https://vidprime.top/movie/550',
     'https://www.viduki.net/1/movie/550',
@@ -80,6 +87,10 @@ test('dubbed providers contain strictly verified Spanish sources (Embed69 + Vime
   assert.equal(
     resolveProviderUrl(dub[1], 'tv', 1396, 2, 5, 'tt0903747'),
     'https://vimeus.net/e/serie?tmdb=1396&se=2&ep=5'
+  );
+  assert.equal(
+    resolveProviderUrl(dub[2], 'tv', 1396, 2, 5, 'tt0903747'),
+    'https://xupalace.org/f/tt0903747-2x05'
   );
 });
 
@@ -455,5 +466,48 @@ test('strict original-audio filters block Indian/foreign dubs, normalize HLS mul
   assert.ok(unzipped);
   assert.ok(new TextDecoder().decode(unzipped).includes('مرحبا'));
 });
+
+test('VIP code format generation, normalization, and expiration checks work accurately', () => {
+  const generated = generateVipCodeString();
+  assert.equal(isValidVipCodeFormat(generated), true);
+  assert.equal(normalizeVipCode('  monta-dhjt-v9nm  '), 'MONTA-DHJT-V9NM');
+  assert.equal(normalizeVipCode('montadhjtv9nm'), 'MONTA-DHJT-V9NM');
+  assert.equal(isValidVipCodeFormat('INVALID-123'), false);
+
+  assert.equal(
+    isMembershipActive({
+      uid: 'u1',
+      plan: 'mega',
+      codeUsed: generated,
+      durationDays: 0,
+      isPermanent: true,
+      expiresAtMs: 0,
+    }),
+    true
+  );
+  assert.equal(
+    isMembershipActive({
+      uid: 'u1',
+      plan: 'fan',
+      codeUsed: generated,
+      durationDays: 30,
+      isPermanent: false,
+      expiresAtMs: Date.now() + 60_000,
+    }),
+    true
+  );
+  assert.equal(
+    isMembershipActive({
+      uid: 'u1',
+      plan: 'fan',
+      codeUsed: generated,
+      durationDays: 30,
+      isPermanent: false,
+      expiresAtMs: Date.now() - 10_000,
+    }),
+    false
+  );
+});
+
 
 

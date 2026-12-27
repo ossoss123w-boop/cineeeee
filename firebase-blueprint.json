@@ -203,6 +203,53 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["roomId", "senderUid", "senderName", "senderPhoto", "text", "createdAt"]
+    },
+    "VipCode": {
+      "title": "VipCode",
+      "description": "Activation code generated exclusively by owner ossoss123w@gmail.com to unlock VIP playback.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 10, "maxLength": 24, "pattern": "^MONTA-[A-Z0-9]{4}-[A-Z0-9]{4}$" },
+        "plan": { "type": "string", "enum": ["fan", "mega"] },
+        "durationDays": { "type": "number", "enum": [0, 30, 365] },
+        "note": { "type": "string", "maxLength": 80 },
+        "maxUses": { "type": "number" },
+        "usedCount": { "type": "number" },
+        "active": { "type": "boolean" },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "plan", "durationDays", "note", "maxUses", "usedCount", "active", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "VipRedemption": {
+      "title": "VipRedemption",
+      "description": "Immutable redemption proof preventing duplicate code usage by the same account.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 10, "maxLength": 24, "pattern": "^MONTA-[A-Z0-9]{4}-[A-Z0-9]{4}$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "plan": { "type": "string", "enum": ["fan", "mega"] },
+        "durationDays": { "type": "number", "enum": [0, 30, 365] },
+        "redeemedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "uid", "plan", "durationDays", "redeemedAt"]
+    },
+    "VipMembership": {
+      "title": "VipMembership",
+      "description": "Active VIP access record synced across devices for a verified Firebase user.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "plan": { "type": "string", "enum": ["fan", "mega"] },
+        "codeUsed": { "type": "string", "minLength": 10, "maxLength": 24, "pattern": "^MONTA-[A-Z0-9]{4}-[A-Z0-9]{4}$" },
+        "durationDays": { "type": "number", "enum": [0, 30, 365] },
+        "isPermanent": { "type": "boolean" },
+        "expiresAtMs": { "type": "number" },
+        "activatedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "plan", "codeUsed", "durationDays", "isPermanent", "expiresAtMs", "activatedAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -257,6 +304,18 @@
     "/watchRooms/{roomId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/WatchRoomMessage" },
       "description": "Real-time chat messages inside a Watch2Together room."
+    },
+    "/vipCodes/{code}": {
+      "schema": { "$ref": "#/entities/VipCode" },
+      "description": "VIP activation codes managed exclusively by owner ossoss123w@gmail.com."
+    },
+    "/vipRedemptions/{redemptionId}": {
+      "schema": { "$ref": "#/entities/VipRedemption" },
+      "description": "Atomic proof of code redemption keyed by code__uid."
+    },
+    "/vipMemberships/{uid}": {
+      "schema": { "$ref": "#/entities/VipMembership" },
+      "description": "Verified VIP membership status granting playback access."
     }
   }
 }

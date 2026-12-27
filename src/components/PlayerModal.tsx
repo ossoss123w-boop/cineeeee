@@ -5,12 +5,15 @@ import Peer, { type DataConnection, type MediaConnection } from 'peerjs';
 import {
   ArrowLeft,
   Captions,
+  Check,
   ChevronDown,
   Copy,
+  Crown,
   Film,
   Keyboard,
   Link2,
   Loader2,
+  Lock,
   Maximize2,
   Mic,
   MicOff,
@@ -75,6 +78,9 @@ interface PlayerModalProps {
   roomId: string | null;
   user: User | null;
   profile: UserProfile | null;
+  canPlay: boolean;
+  vipLoading?: boolean;
+  onOpenPremium: () => void;
   apiKey: string;
   language: string;
   defaultProvider: string;
@@ -192,6 +198,9 @@ export function PlayerModal({
   roomId,
   user,
   profile,
+  canPlay,
+  vipLoading = false,
+  onOpenPremium,
   apiKey,
   language,
   defaultProvider,
@@ -257,6 +266,7 @@ export function PlayerModal({
   const [activeSubtitleId, setActiveSubtitleId] = useState<string>('');
   const [activeSubtitleLang, setActiveSubtitleLang] = useState<'ar' | 'es'>('ar');
   const [spanishMirrors, setSpanishMirrors] = useState<SpanishMirrorOption[]>([]);
+  const [spanishLangFilter, setSpanishLangFilter] = useState<'ALL' | 'LAT' | 'ESP'>('ALL');
   const [loadingSpanishMirrors, setLoadingSpanishMirrors] = useState<boolean>(false);
   const [activeSpanishMirrorUrl, setActiveSpanishMirrorUrl] = useState<string>('');
   const [activeSpanishMirrorLabel, setActiveSpanishMirrorLabel] = useState<string>('');
@@ -545,9 +555,12 @@ export function PlayerModal({
       ? activeHtml5Preset.nombre
       : activeSpanishMirrorLabel || activeProvider?.nombre || 'Embed69 · LAT / ESP';
 
-  // Load real verified LAT / ESP Embed mirrors for this exact title/episode
+  // Load real verified LAT / ESP Embed mirrors for this exact title/episode (ONLY when VIP/unlocked)
   useEffect(() => {
-    if (!isOpen || !tmdbId) return;
+    if (!isOpen || !tmdbId || !canPlay) {
+      setLoadingSpanishMirrors(false);
+      return;
+    }
     let cancelled = false;
     setLoadingSpanishMirrors(true);
     resolveWorkerSpanishMirrors({
@@ -556,6 +569,7 @@ export function PlayerModal({
       season: temporada,
       episode: episodio,
       imdbId,
+      title: titulo,
     })
       .then((list) => {
         if (!cancelled) setSpanishMirrors(list);
@@ -566,7 +580,12 @@ export function PlayerModal({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, tmdbId, tipo, temporada, episodio, imdbId]);
+  }, [isOpen, tmdbId, tipo, temporada, episodio, imdbId, titulo, canPlay]);
+
+  const filteredSpanishMirrors = useMemo(() => {
+    if (spanishLangFilter === 'ALL') return spanishMirrors;
+    return spanishMirrors.filter((m) => m.lang === spanishLangFilter);
+  }, [spanishMirrors, spanishLangFilter]);
 
   // Convert external .srt or pass through .vtt to browser-ready subtitle track
   useEffect(() => {
@@ -1437,7 +1456,7 @@ export function PlayerModal({
       presetIdx: number,
       opts: { allowFallback: boolean; seasonOverride?: number; episodeOverride?: number }
     ) => {
-      if (!tmdbId) return;
+      if (!tmdbId || !canPlay) return;
       const preset = getHtml5PresetByIdx(presetIdx);
       const targetSeason = opts.seasonOverride ?? temporada;
       const targetEp = opts.episodeOverride ?? episodio;
@@ -1603,7 +1622,7 @@ export function PlayerModal({
         }
       }
     },
-    [tmdbId, tipo, temporada, episodio, imdbId, displayClockSec, durationSeconds]
+    [tmdbId, tipo, temporada, episodio, imdbId, displayClockSec, durationSeconds, titulo, originalLanguage, canPlay]
   );
 
   // Keep refs synchronized for HLS / <video> error rotation without re-mounting HLS
@@ -1690,7 +1709,7 @@ export function PlayerModal({
 
   // Automatically extract stream when opening or entering an HTML5 room without stream URL
   useEffect(() => {
-    if (!isOpen || !tmdbId || roomFull || roomNotFound) return;
+    if (!isOpen || !tmdbId || roomFull || roomNotFound || !canPlay) return;
     if (serverGroup !== 'direct' || activeDirectUrl) return;
     if (isWatchRoom && !roomDoc) return;
     // Wait briefly for IMDb ID resolution so OpenSubtitles & Embed69 extract accurately
@@ -1703,6 +1722,7 @@ export function PlayerModal({
     void extractHtml5Preset(serverIdx, { allowFallback: true });
   }, [
     isOpen,
+    canPlay,
     tmdbId,
     tipo,
     temporada,
@@ -1720,8 +1740,12 @@ export function PlayerModal({
     extractHtml5Preset,
   ]);
 
-  // Select one of the 5 HTML5 Watch2Together servers (Sub ES / Sub AR / 3x Dub ES)
+  // Select one of the 6 HTML5 Watch2Together servers (Sub ES / Sub AR / 3x Dub ES / Árabe Pro)
   const handleSelectHtml5Preset = async (presetIdx: number) => {
+    if (!canPlay) {
+      onOpenPremium();
+      return;
+    }
     const preset = getHtml5PresetByIdx(presetIdx);
     setServerGroup('direct');
     setServerIdx(preset.serverIdx);
@@ -2101,7 +2125,11 @@ export function PlayerModal({
               </button>
               <button
                 type="button"
-                onClick={() =>
+                onClick={() => {
+                  if (!canPlay) {
+                    onOpenPremium();
+                    return;
+                  }
                   onConvertToWatchRoom({
                     tipo,
                     id: tmdbId,
@@ -2117,8 +2145,8 @@ export function PlayerModal({
                     subtitleUrl: serverGroup === 'direct' ? activeSubtitleUrl : '',
                     positionSeconds: displayClockSec,
                     durationSeconds,
-                  })
-                }
+                  });
+                }}
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#e50914] hover:bg-red-600 text-white text-xs font-semibold transition-colors whitespace-nowrap"
               >
                 <Tv className="w-3.5 h-3.5" />
@@ -2146,7 +2174,91 @@ export function PlayerModal({
             ref={stageRef}
             className="relative w-full bg-black h-[46vh] min-h-[270px] sm:h-[58vh] lg:h-[62vh]"
           >
-            {roomFull ? (
+            {!canPlay ? (
+              <div className="relative w-full h-full grid grid-cols-1 md:grid-cols-12 overflow-hidden bg-[#0b0d13]">
+                {/* Left: Blurred Backdrop + Padlock Overlay */}
+                <div className="relative md:col-span-6 flex flex-col items-center justify-center p-6 text-center overflow-hidden min-h-[190px]">
+                  {(target?.itemMeta?.backdrop_path || target?.itemMeta?.poster_path || roomDoc?.posterPath) && (
+                    <img
+                      src={`https://image.tmdb.org/t/p/w780${target?.itemMeta?.backdrop_path || target?.itemMeta?.poster_path || roomDoc?.posterPath}`}
+                      alt=""
+                      aria-hidden="true"
+                      referrerPolicy="no-referrer"
+                      className="absolute inset-0 w-full h-full object-cover scale-110 blur-md opacity-45"
+                    />
+                  )}
+                  <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/65 to-black/55" />
+                  <div className="relative z-10 flex flex-col items-center gap-2.5 max-w-xs">
+                    {vipLoading ? (
+                      <Loader2 className="w-8 h-8 text-amber-400 animate-spin" />
+                    ) : (
+                      <div className="w-12 h-12 rounded-2xl bg-black/55 border border-amber-400/40 flex items-center justify-center shadow-xl">
+                        <Lock className="w-6 h-6 text-amber-400" />
+                      </div>
+                    )}
+                    <p className="text-base sm:text-lg font-extrabold text-white tracking-tight">
+                      {vipLoading ? 'Verificando tu pase VIP...' : 'Reproducción bloqueada'}
+                    </p>
+                    <p className="text-xs sm:text-sm text-zinc-200/90 leading-relaxed">
+                      {vipLoading
+                        ? 'Comprobando tu suscripción en Firebase...'
+                        : user
+                          ? 'Canjea tu código VIP en tu cuenta para reproducir'
+                          : 'Inicia sesión y canjea tu código VIP para reproducir'}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Right: Bold Orange Premium Card (matches screenshot reference) */}
+                <div className="md:col-span-6 bg-gradient-to-br from-[#f59e0b] via-[#f97316] to-[#ea580c] text-[#0b0b0d] p-6 sm:p-8 flex flex-col justify-center gap-4">
+                  <div className="space-y-1.5">
+                    <h3 className="text-2xl sm:text-3xl font-extrabold tracking-tight leading-tight">
+                      Velo ya con Premium
+                    </h3>
+                    <p className="text-xs sm:text-sm font-semibold text-black/85 leading-snug max-w-md">
+                      Todos los servidores (ES, AR, 1080p/4K HD y Watch2Together) están bloqueados hasta introducir un código VIP.
+                    </p>
+                  </div>
+
+                  <ul className="space-y-1.5 text-xs sm:text-sm font-semibold text-black/90">
+                    <li className="flex items-center gap-2">
+                      <Check className="w-4 h-4 stroke-[2.5] shrink-0" />
+                      <span>Reproductor HTML5 sin anuncios en 1080p / 4K HD</span>
+                    </li>
+                    <li className="flex items-center gap-2">
+                      <Check className="w-4 h-4 stroke-[2.5] shrink-0" />
+                      <span>Doblaje español LAT/ESP y subtítulos AR / ES automáticos</span>
+                    </li>
+                    <li className="flex items-center gap-2">
+                      <Check className="w-4 h-4 stroke-[2.5] shrink-0" />
+                      <span>VIP guardado en tu cuenta Firebase entre dispositivos</span>
+                    </li>
+                    <li className="flex items-center gap-2">
+                      <Check className="w-4 h-4 stroke-[2.5] shrink-0" />
+                      <span>Salas Watch2Together y soporte Smart TV / mando PS4</span>
+                    </li>
+                  </ul>
+
+                  <div className="pt-1 flex flex-col items-start gap-2.5 max-w-sm">
+                    <button
+                      type="button"
+                      onClick={onOpenPremium}
+                      className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-lg bg-[#232732] hover:bg-[#171a22] text-white text-xs sm:text-sm font-extrabold tracking-wide shadow-lg transition-colors"
+                    >
+                      <Crown className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span>CANJEAR CÓDIGO O VER PLANES</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onClose}
+                      className="text-xs font-extrabold tracking-wide text-black/80 hover:text-black underline-offset-4 hover:underline"
+                    >
+                      ← VOLVER AL CATÁLOGO
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : roomFull ? (
               <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center space-y-3 bg-[#0e0f17]">
                 <Users className="w-10 h-10 text-[#e50914]" />
                 <p className="text-base font-bold text-white">
@@ -2423,7 +2535,7 @@ export function PlayerModal({
           </div>
 
           {/* Synchronized Playback Controls Bar */}
-          <div className="bg-[#11121a] border-t border-white/10 px-4 sm:px-6 py-3 space-y-2.5">
+          <div className={`bg-[#11121a] border-t border-white/10 px-4 sm:px-6 py-3 space-y-2.5 ${!canPlay ? 'opacity-45 pointer-events-none select-none' : ''}`}>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
                 <button
@@ -2572,7 +2684,7 @@ export function PlayerModal({
           </div>
 
           {/* 6 Dedicated HTML5 Synced Servers + Embed Fallback Panel */}
-          <div className="bg-[#0c0d14] border-t border-white/10 px-4 sm:px-6 py-4 space-y-4">
+          <div className={`bg-[#0c0d14] border-t border-white/10 px-4 sm:px-6 py-4 space-y-4 ${!canPlay ? 'opacity-50 pointer-events-none select-none' : ''}`}>
             {/* 6 HTML5 Watch2Together Servers */}
             <div
               ref={serversSectionRef}
@@ -2847,23 +2959,40 @@ export function PlayerModal({
                   })}
                 </div>
 
-                {/* Live verified LAT / ESP mirrors decrypted from Embed69 + Vimeus */}
-                <div className="pt-1 border-t border-white/10 space-y-1.5">
-                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                {/* Live verified LAT / ESP mirrors decrypted from Embed69 + Xupalace + Vimeus + PelisPlusHD */}
+                <div className="pt-1 border-t border-white/10 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                     <span className="font-medium text-zinc-300">
                       {loadingSpanishMirrors
                         ? 'Verificando espejos reales en español...'
                         : spanishMirrors.length > 0
-                          ? `Espejos directos LAT / ESP (${spanishMirrors.length})`
+                          ? `Espejos directos LAT / ESP (${filteredSpanishMirrors.length}/${spanishMirrors.length})`
                           : 'No se encontraron espejos extra para este título todavía.'}
                     </span>
-                    {loadingSpanishMirrors && (
-                      <Loader2 className="w-3.5 h-3.5 text-emerald-300 animate-spin" />
-                    )}
+                    <div className="flex items-center gap-1">
+                      {loadingSpanishMirrors ? (
+                        <Loader2 className="w-3.5 h-3.5 text-emerald-300 animate-spin" />
+                      ) : spanishMirrors.length > 0 ? (
+                        (['ALL', 'LAT', 'ESP'] as const).map((langOpt) => (
+                          <button
+                            key={langOpt}
+                            type="button"
+                            onClick={() => setSpanishLangFilter(langOpt)}
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold transition-colors ${
+                              spanishLangFilter === langOpt
+                                ? 'bg-emerald-500 text-black'
+                                : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-300'
+                            }`}
+                          >
+                            {langOpt === 'ALL' ? 'Todos' : langOpt === 'LAT' ? 'Latino' : 'Castellano'}
+                          </button>
+                        ))
+                      ) : null}
+                    </div>
                   </div>
-                  {spanishMirrors.length > 0 && (
+                  {filteredSpanishMirrors.length > 0 && (
                     <div className="flex flex-wrap gap-1.5">
-                      {spanishMirrors.map((mirror) => {
+                      {filteredSpanishMirrors.map((mirror) => {
                         const active =
                           serverGroup !== 'direct' &&
                           activeSpanishMirrorUrl === mirror.embedUrl;

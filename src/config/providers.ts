@@ -23,6 +23,7 @@ function decodeEndpoint(bytes: readonly number[]): string {
 const EP = {
   embed69: [33, 36, 35, 46, 22, 86, 92, 85, 228, 229, 237, 243, 249, 146, 146, 156, 214, 178, 160, 225, 179, 243],
   vimeus: [33, 36, 35, 46, 22, 86, 92, 85, 247, 225, 226, 243, 232, 215, 133, 220, 220, 180, 232, 171, 250],
+  xupalace: [33, 36, 35, 46, 22, 86, 92, 85, 249, 253, 255, 247, 241, 197, 200, 215, 151, 175, 181, 169, 250, 186, 204],
   vidsrc: [33, 36, 35, 46, 22, 86, 92, 85, 247, 225, 235, 229, 239, 199, 133, 193, 209, 239, 162, 163, 183, 185, 135, 197],
   vidprime: [33, 36, 35, 46, 22, 86, 92, 85, 247, 225, 235, 230, 239, 205, 198, 215, 151, 180, 168, 190, 250],
   viduki: [33, 36, 35, 46, 22, 86, 92, 85, 246, 255, 248, 184, 235, 205, 207, 199, 210, 169, 233, 160, 176, 168, 204, 219, 222],
@@ -229,6 +230,7 @@ export async function resolveWorkerSpanishMirrors(params: {
   season: number;
   episode: number;
   imdbId?: string;
+  title?: string;
 }): Promise<SpanishMirrorOption[]> {
   if (!params.tmdbId) return [];
   const worker = getWorkerProxyBase();
@@ -243,6 +245,7 @@ export async function resolveWorkerSpanishMirrors(params: {
     url.searchParams.set('s', String(params.season));
     url.searchParams.set('e', String(params.episode));
     if (params.imdbId) url.searchParams.set('imdb', params.imdbId);
+    if (params.title) url.searchParams.set('title', params.title.slice(0, 120));
     const res = await fetch(url.toString());
     if (!res.ok) return [];
     const data = (await res.json()) as { mirrors?: SpanishMirrorOption[] };
@@ -291,6 +294,22 @@ export const PROVEEDORES: ProviderConfig[] = [
         tipo === 'tv'
           ? `${base}serie?tmdb=${id}&se=${t}&ep=${e}`
           : `${base}movie?tmdb=${id}`;
+      return sanitizeHttpUrl(raw);
+    },
+  },
+  {
+    id: 'xupalace-es',
+    nombre: 'Xupalace · LAT / ESP',
+    category: 'dub',
+    langTag: 'LAT / ESP',
+    requiresImdb: true,
+    getUrl: (tipo: MediaType, _id: number, t = 1, e = 1, imdbId = '') => {
+      if (!imdbId) return '';
+      const ep = String(Number(e) || 1).padStart(2, '0');
+      const raw =
+        tipo === 'tv'
+          ? `${decodeEndpoint(EP.xupalace)}${imdbId}-${Number(t) || 1}x${ep}`
+          : `${decodeEndpoint(EP.xupalace)}${imdbId}`;
       return sanitizeHttpUrl(raw);
     },
   },

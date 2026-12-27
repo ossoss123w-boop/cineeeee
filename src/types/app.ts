@@ -262,3 +262,31 @@ export interface PlayerTarget {
   directSubtitleUrl?: string;
   watchRoomId?: string;
 }
+
+export type VipPlan = 'fan' | 'mega';
+export type VipDurationDays = 0 | 30 | 365;
+
+export interface VipCodeDoc {
+  code: string;
+  plan: VipPlan;
+  durationDays: VipDurationDays;
+  note: string;
+  maxUses: number;
+  usedCount: number;
+  active: boolean;
+  createdByUid: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface VipMembershipDoc {
+  uid: string;
+  plan: VipPlan;
+  codeUsed: string;
+  durationDays: VipDurationDays;
+  isPermanent: boolean;
+  expiresAtMs: number;
+  activatedAt?: unknown;
+  updatedAt?: unknown;
+}
+
