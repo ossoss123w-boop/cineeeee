@@ -205,9 +205,53 @@ export interface Html5MirrorOption {
   subtitleUrl: string;
   sourceName: string;
   lang: string;
+  audioGroup?: AudioDubGroup;
+  cleanRaw?: boolean;
+  kind?: 'hls' | 'mp4';
   qualityLabel?: string;
   latencyMs?: number;
   directAccess?: boolean;
+}
+
+export type AudioDubGroup = 'orig' | 'es-lat' | 'es-cast';
+
+export interface ResolvedAudioTrack {
+  id: string;
+  audio: AudioDubGroup;
+  label: string;
+  sourceName: string;
+  quality: string;
+  kind: 'hls' | 'mp4';
+  streamUrl: string;
+  subtitleUrl?: string;
+  cleanRaw: boolean;
+  directAccess?: boolean;
+  latencyMs?: number;
+}
+
+export interface ResolvedSubtitleTrack {
+  id: string;
+  lang: 'es' | 'ar';
+  label: string;
+  url: string;
+  sourceName?: string;
+  autoTranslated?: boolean;
+}
+
+export interface MovieResolveResponse {
+  status: 'ready' | 'embed_fallback';
+  imdbId: string;
+  origLang: string;
+  cachedAt: number;
+  audioGroups: Array<{
+    audio: AudioDubGroup;
+    label: string;
+    count: number;
+  }>;
+  tracks: ResolvedAudioTrack[];
+  subtitles: ResolvedSubtitleTrack[];
+  fallbackProviderId: string;
+  fallbackEmbedUrl?: string;
 }
 
 export interface Html5SubtitleOption {
@@ -216,6 +260,7 @@ export interface Html5SubtitleOption {
   lang: 'ar' | 'es';
   url: string;
   sourceName?: string;
+  autoTranslated?: boolean;
 }
 
 export interface SpanishMirrorOption {

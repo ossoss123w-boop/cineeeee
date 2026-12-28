@@ -4,7 +4,10 @@ import type {
   Html5PresetConfig,
   Html5SubtitleOption,
   MediaType,
+  MovieResolveResponse,
   ProviderConfig,
+  ResolvedAudioTrack,
+  ResolvedSubtitleTrack,
   ServerGroup,
   SpanishMirrorOption,
 } from '../types/app';
@@ -262,6 +265,166 @@ export async function resolveWorkerSpanishMirrors(params: {
       .filter((m) => Boolean(m.embedUrl));
   } catch {
     return [];
+  }
+}
+
+const RESOLVE_SWR_PREFIX = 'bymonta_resolve_swr_v1:';
+const RESOLVE_SWR_FRESH_MS = 20 * 60 * 1000;
+const RESOLVE_SWR_MAX_AGE_MS = 60 * 60 * 1000;
+
+export function buildMovieResolveCacheKey(params: {
+  tipo: MediaType;
+  tmdbId: number;
+  season: number;
+  episode: number;
+  origLang?: string;
+}): string {
+  const normLang = (params.origLang || 'en').toLowerCase().split(/[-_]/)[0] || 'en';
+  return `${RESOLVE_SWR_PREFIX}${params.tipo}:${params.tmdbId}:${params.season}:${params.episode}:${normLang}`;
+}
+
+export function readMovieResolveSwrCache(cacheKey: string): {
+  data: MovieResolveResponse;
+  isStale: boolean;
+} | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(cacheKey);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { savedAt?: number; data?: MovieResolveResponse };
+    if (!parsed?.data || !Array.isArray(parsed.data.tracks) || parsed.data.tracks.length === 0) {
+      return null;
+    }
+    const age = Date.now() - Number(parsed.savedAt || 0);
+    if (age > RESOLVE_SWR_MAX_AGE_MS) {
+      window.localStorage.removeItem(cacheKey);
+      return null;
+    }
+    return {
+      data: parsed.data,
+      isStale: age > RESOLVE_SWR_FRESH_MS,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeMovieResolveSwrCache(cacheKey: string, data: MovieResolveResponse): void {
+  if (typeof window === 'undefined' || data.status !== 'ready' || data.tracks.length === 0) return;
+  try {
+    const keys: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const k = window.localStorage.key(i);
+      if (k && k.startsWith(RESOLVE_SWR_PREFIX)) keys.push(k);
+    }
+    if (keys.length >= 25) {
+      for (const oldKey of keys.slice(0, keys.length - 20)) {
+        window.localStorage.removeItem(oldKey);
+      }
+    }
+    window.localStorage.setItem(
+      cacheKey,
+      JSON.stringify({ savedAt: Date.now(), data })
+    );
+  } catch {
+    // Ignore storage quota overflow gracefully
+  }
+}
+
+export async function resolveMovieBundle(params: {
+  tipo: MediaType;
+  tmdbId: number;
+  season: number;
+  episode: number;
+  imdbId?: string;
+  title?: string;
+  origLang?: string;
+  fresh?: boolean;
+}): Promise<MovieResolveResponse | null> {
+  if (!params.tmdbId) return null;
+  const worker = getWorkerProxyBase();
+  const baseEndpoint = worker
+    ? `${worker.replace(/\/+$/, '')}/api/movie/resolve`
+    : `${window.location.origin}/api/movie/resolve`;
+
+  try {
+    const url = new URL(baseEndpoint);
+    url.searchParams.set('type', params.tipo);
+    url.searchParams.set('tmdb', String(params.tmdbId));
+    url.searchParams.set('s', String(params.season));
+    url.searchParams.set('e', String(params.episode));
+    if (params.imdbId) url.searchParams.set('imdb', params.imdbId);
+    if (params.title) url.searchParams.set('title', params.title.slice(0, 120));
+    if (params.origLang) url.searchParams.set('origLang', params.origLang.slice(0, 12));
+    if (params.fresh) url.searchParams.set('fresh', '1');
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 9000);
+    let res: Response;
+    try {
+      res = await fetch(url.toString(), { signal: controller.signal });
+    } finally {
+      window.clearTimeout(timer);
+    }
+    if (!res.ok) return null;
+
+    const raw = (await res.json()) as Partial<MovieResolveResponse>;
+    const tracks: ResolvedAudioTrack[] = (Array.isArray(raw.tracks) ? raw.tracks : [])
+      .map((t, idx) => ({
+        id: typeof t?.id === 'string' && t.id ? t.id : `track-${idx}`,
+        audio:
+          t?.audio === 'es-lat' || t?.audio === 'es-cast' ? t.audio : ('orig' as const),
+        label: typeof t?.label === 'string' && t.label ? t.label : `Servidor ${idx + 1}`,
+        sourceName:
+          typeof t?.sourceName === 'string' && t.sourceName ? t.sourceName : 'HTML5 Directo',
+        quality: typeof t?.quality === 'string' && t.quality ? t.quality : 'HD',
+        kind: t?.kind === 'mp4' ? ('mp4' as const) : ('hls' as const),
+        streamUrl: sanitizeHttpUrl(t?.streamUrl || ''),
+        subtitleUrl: sanitizeHttpUrl(t?.subtitleUrl || ''),
+        cleanRaw: Boolean(t?.cleanRaw),
+        directAccess: Boolean(t?.directAccess),
+        latencyMs:
+          typeof t?.latencyMs === 'number' && Number.isFinite(t.latencyMs)
+            ? Math.max(1, Math.round(t.latencyMs))
+            : undefined,
+      }))
+      .filter((t) => Boolean(t.streamUrl));
+
+    const subtitles: ResolvedSubtitleTrack[] = (
+      Array.isArray(raw.subtitles) ? raw.subtitles : []
+    )
+      .map((s, idx) => ({
+        id: typeof s?.id === 'string' && s.id ? s.id : `sub-${idx}`,
+        lang: (s?.lang === 'ar' ? 'ar' : 'es') as 'es' | 'ar',
+        label: typeof s?.label === 'string' && s.label ? s.label : `Subtítulo ${idx + 1}`,
+        url: sanitizeHttpUrl(s?.url || ''),
+        sourceName: typeof s?.sourceName === 'string' ? s.sourceName : undefined,
+        autoTranslated: Boolean(s?.autoTranslated),
+      }))
+      .filter((s) => Boolean(s.url));
+
+    const normalized: MovieResolveResponse = {
+      status: tracks.length > 0 ? 'ready' : 'embed_fallback',
+      imdbId: typeof raw.imdbId === 'string' ? raw.imdbId : params.imdbId || '',
+      origLang: typeof raw.origLang === 'string' ? raw.origLang : params.origLang || 'en',
+      cachedAt: typeof raw.cachedAt === 'number' ? raw.cachedAt : Date.now(),
+      audioGroups: Array.isArray(raw.audioGroups) ? raw.audioGroups : [],
+      tracks,
+      subtitles,
+      fallbackProviderId:
+        typeof raw.fallbackProviderId === 'string' && raw.fallbackProviderId
+          ? raw.fallbackProviderId
+          : params.imdbId
+            ? 'embed69-es'
+            : 'vimeus-es',
+      fallbackEmbedUrl: sanitizeHttpUrl(raw.fallbackEmbedUrl || '') || undefined,
+    };
+
+    const key = buildMovieResolveCacheKey(params);
+    writeMovieResolveSwrCache(key, normalized);
+    return normalized;
+  } catch {
+    return null;
   }
 }
 

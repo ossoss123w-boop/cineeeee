@@ -289,7 +289,6 @@ export default function App() {
             : Promise.resolve({ episodes: [] as EpisodeSummary[] }),
         ]);
 
-        const fallbackSpanishServer = resolvedImdb ? PROVEEDOR_DEFECTO : 'vimeus-es';
         setDetailTarget(null);
         setActiveWatchRoomId(null);
         setPlayerTarget({
@@ -302,7 +301,7 @@ export default function App() {
           episodes: Array.isArray(seasonData.episodes) ? seasonData.episodes : [],
           itemMeta: { ...detail, media_type: mediaType },
           resumeSeconds: 0,
-          preferredServerId: fallbackSpanishServer,
+          preferredServerId: 'html5-orig',
         });
       } catch {
         notify('No se pudo encontrar esa película o serie en el catálogo.', 'warning');
@@ -839,9 +838,9 @@ export default function App() {
     setDetailTarget(null);
     setActiveWatchRoomId(null);
     const chosenProvId =
-      hist?.serverId && (hist.serverId.startsWith('html5-') || getProviderById(hist.serverId).category === 'dub')
+      hist?.serverId && hist.serverId.startsWith('html5-')
         ? hist.serverId
-        : defaultProvider;
+        : 'html5-orig';
     setPlayerTarget({
       tipo: mediaType,
       id: item.id,

@@ -11,13 +11,21 @@ import {
 } from '../src/services/vipService.ts';
 import { sanitizeHttpUrl, sortedPairId, isValidUsername } from '../src/utils/security.ts';
 import {
+  filterPlayableHlsLevels,
+  getActiveSubtitleCues,
+  isRtlSubtitleText,
+  parseWebVttCuesClient,
+} from '../src/utils/subtitles.ts';
+import {
   assertSafePublicHttpUrl,
+  computeAutoSyncOffsetSeconds,
   convertSrtTextToVtt,
   decryptVidnestEnvelope,
   decryptVidrockToken,
   extractFirstSubtitleFromZip,
   extractMediaLinksFromText,
   handleApiRequest,
+  inspectAndFilterHevcManifest,
   inspectAndNormalizeAudioManifest,
   isAllowedOriginalAudioLabel,
   isContaminatedIndianStreamUrl,
@@ -26,6 +34,8 @@ import {
   parseMaxM3u8Height,
   rankExtractedStreams,
   rewriteM3u8Manifest,
+  shiftVttTimestamps,
+  stripSubtitleSpamFromVtt,
   unpackDeanEdwards,
   unwrapVidprimeProxyUrl,
 } from '../worker/extractor.ts';
@@ -508,6 +518,180 @@ test('VIP code format generation, normalization, and expiration checks work accu
     false
   );
 });
+
+test('HEVC/10-bit HLS filter removes incompatible H.265 tracks and keeps H.264', () => {
+  const master = [
+    '#EXTM3U',
+    '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=3840x2160,CODECS="hev1.2.4.L150.B0,mp4a.40.2"',
+    '4k_hevc.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,CODECS="avc1.64002a,mp4a.40.2"',
+    '1080_h264.m3u8',
+  ].join('\n');
+
+  const serverFiltered = inspectAndFilterHevcManifest(master);
+  assert.equal(serverFiltered.allHevc, false);
+  assert.equal(serverFiltered.filteredManifest.includes('4k_hevc.m3u8'), false);
+  assert.ok(serverFiltered.filteredManifest.includes('1080_h264.m3u8'));
+
+  const allHevc = [
+    '#EXTM3U',
+    '#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,CODECS="hvc1.1.6.L120.90,mp4a.40.2"',
+    '1080_hevc.m3u8',
+  ].join('\n');
+  assert.equal(inspectAndFilterHevcManifest(allHevc).allHevc, true);
+
+  const clientLevels = [
+    { height: 2160, codecs: 'hev1.2.4.L150.B0', name: '4K HEVC' },
+    { height: 720, codecs: 'avc1.4d401f', name: '720p' },
+    { height: 1080, codecs: 'avc1.64002a', name: '1080p' },
+  ];
+  const filteredClient = filterPlayableHlsLevels(clientLevels);
+  assert.equal(filteredClient.rejectedHevcCount, 1);
+  assert.equal(filteredClient.playable.length, 2);
+  assert.equal(filteredClient.playable[0].height, 1080);
+});
+
+test('/api/proxy/media rewrites EXT-X-MAP & EXT-X-KEY, retries 403 without Origin, and forwards 206 Range + spoofed .jpg TS', async () => {
+  const manifest = [
+    '#EXTM3U',
+    '#EXT-X-MAP:URI="init.mp4"',
+    '#EXT-X-KEY:METHOD=AES-128,URI="/key.bin"',
+    'seg_01.jpg',
+  ].join('\n');
+  const rewritten = rewriteM3u8Manifest(
+    manifest,
+    new URL('https://cdn.example.com/hls/720p.m3u8'),
+    'https://cineeeee.ossoss123w.workers.dev',
+    'https://embed.example.com/',
+    'https://embed.example.com',
+    undefined,
+    '/api/proxy/media'
+  );
+  assert.ok(rewritten.includes('/api/proxy/media?url=https%3A%2F%2Fcdn.example.com%2Fhls%2Finit.mp4'));
+  assert.ok(rewritten.includes('/api/proxy/media?url=https%3A%2F%2Fcdn.example.com%2Fkey.bin'));
+  assert.ok(rewritten.includes('/api/proxy/media?url=https%3A%2F%2Fcdn.example.com%2Fhls%2Fseg_01.jpg'));
+
+  const originalFetch = globalThis.fetch;
+  let seenHeadersCount = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const u = String(input);
+    const hdrs = new Headers(init?.headers);
+    if (u.includes('origin-blocked.mp4')) {
+      seenHeadersCount += 1;
+      if (hdrs.has('Origin')) {
+        return new Response('Forbidden', { status: 403 });
+      }
+      assert.equal(hdrs.get('Range'), 'bytes=0-3');
+      return new Response(new Uint8Array([0x00, 0x00, 0x00, 0x20]), {
+        status: 206,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Content-Range': 'bytes 0-3/100',
+          'Accept-Ranges': 'bytes',
+        },
+      });
+    }
+    if (u.includes('spoofed-seg.jpg')) {
+      return new Response(new Uint8Array([0x47, 0x40, 0x00, 0x10]), {
+        status: 200,
+        headers: { 'Content-Type': 'image/jpeg' },
+      });
+    }
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const rangeReq = new Request(
+      'https://cineeeee.ossoss123w.workers.dev/api/proxy/media?url=' +
+        encodeURIComponent('https://cdn.example.com/origin-blocked.mp4') +
+        '&orig=' +
+        encodeURIComponent('https://bad-origin.example'),
+      { headers: { Range: 'bytes=0-3' } }
+    );
+    const rangeRes = await handleApiRequest(rangeReq);
+    assert.ok(rangeRes);
+    assert.equal(seenHeadersCount, 2);
+    assert.equal(rangeRes.status, 206);
+    assert.equal(rangeRes.headers.get('accept-ranges'), 'bytes');
+    assert.equal(rangeRes.headers.get('content-range'), 'bytes 0-3/100');
+
+    const jpgTsReq = new Request(
+      'https://cineeeee.ossoss123w.workers.dev/api/proxy/media?url=' +
+        encodeURIComponent('https://cdn.example.com/spoofed-seg.jpg')
+    );
+    const jpgTsRes = await handleApiRequest(jpgTsReq);
+    assert.ok(jpgTsRes);
+    assert.equal(jpgTsRes.status, 200);
+    assert.equal(jpgTsRes.headers.get('content-type'), 'video/mp2t');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('OpenSubtitles spam removal, auto-sync offset detection, and client RTL cue parser work accurately', () => {
+  const dirtyVtt = [
+    'WEBVTT',
+    '',
+    '00:00:01.000 --> 00:00:04.000',
+    'Support us and become VIP member to remove all ads from OpenSubtitles.org',
+    '',
+    '00:00:05.000 --> 00:00:08.500',
+    'أهلاً بكم في عالم السينما',
+    '',
+    '00:00:10.000 --> 00:00:12.000',
+    'Hola mundo',
+  ].join('\n');
+
+  const cleaned = stripSubtitleSpamFromVtt(dirtyVtt);
+  assert.equal(cleaned.includes('OpenSubtitles.org'), false);
+  assert.ok(cleaned.includes('أهلاً بكم في عالم السينما'));
+  assert.ok(cleaned.includes('Hola mundo'));
+
+  const shifted = shiftVttTimestamps(cleaned, 2.5);
+  assert.ok(shifted.includes('00:00:07.500 --> 00:00:11.000'));
+
+  const refVtt = [
+    'WEBVTT',
+    '',
+    '00:00:05.000 --> 00:00:07.000',
+    'Line 1',
+    '',
+    '00:00:10.000 --> 00:00:12.000',
+    'Line 2',
+    '',
+    '00:00:15.000 --> 00:00:17.000',
+    'Line 3',
+    '',
+    '00:00:20.000 --> 00:00:22.000',
+    'Line 4',
+    '',
+    '00:00:25.000 --> 00:00:27.000',
+    'Line 5',
+    '',
+    '00:00:30.000 --> 00:00:32.000',
+    'Line 6',
+    '',
+    '00:00:35.000 --> 00:00:37.000',
+    'Line 7',
+  ].join('\n');
+  const delayedVtt = shiftVttTimestamps(refVtt, 3.0);
+  const autoOffset = computeAutoSyncOffsetSeconds(delayedVtt, refVtt);
+  assert.ok(Math.abs(autoOffset - -3.0) < 0.2);
+
+  const parsedCues = parseWebVttCuesClient(cleaned);
+  assert.equal(parsedCues.length, 2);
+  assert.equal(isRtlSubtitleText(parsedCues[0].text), true);
+  assert.equal(isRtlSubtitleText(parsedCues[1].text), false);
+
+  const activeAt6 = getActiveSubtitleCues(parsedCues, 6.0, 0);
+  assert.equal(activeAt6.length, 1);
+  assert.equal(activeAt6[0].text, 'أهلاً بكم في عالم السينما');
+
+  // With +1.5s manual delay, cue starting at 5.0s should appear at videoTime=6.5s
+  assert.equal(getActiveSubtitleCues(parsedCues, 6.0, 1.5).length, 0);
+  assert.equal(getActiveSubtitleCues(parsedCues, 7.0, 1.5).length, 1);
+});
+
 
 
 

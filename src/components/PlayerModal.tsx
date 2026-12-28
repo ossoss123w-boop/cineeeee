@@ -24,10 +24,13 @@ import {
   RotateCcw,
   RotateCw,
   Send,
+  Settings,
   Sparkles,
   Tv,
+  Upload,
   Users,
   Volume2,
+  VolumeX,
 } from 'lucide-react';
 import {
   TV_PLAYER_ACTION_EVENT,
@@ -38,10 +41,13 @@ import {
 import {
   HTML5_PRESETS,
   PROVEEDORES,
+  buildMovieResolveCacheKey,
   findProviderByGroupAndIdx,
   getHtml5PresetByIdx,
   getProviderById,
   getProviderLocation,
+  readMovieResolveSwrCache,
+  resolveMovieBundle,
   resolveProviderUrl,
   resolveWorkerHtml5Source,
   resolveWorkerSpanishMirrors,
@@ -58,10 +64,12 @@ import {
   upsertWatchParticipant,
 } from '../services/firestoreService';
 import type {
+  AudioDubGroup,
   EpisodeSummary,
   Html5MirrorOption,
   Html5SubtitleOption,
   MediaType,
+  MovieResolveResponse,
   PlayerTarget,
   ServerGroup,
   SpanishMirrorOption,
@@ -71,6 +79,13 @@ import type {
   WatchRoomParticipant,
 } from '../types/app';
 import { formatClock, sanitizeHttpUrl, translateFirebaseError } from '../utils/security';
+import {
+  filterPlayableHlsLevels,
+  getActiveSubtitleCues,
+  isRtlSubtitleText,
+  parseWebVttCuesClient,
+  type SubtitleCue,
+} from '../utils/subtitles';
 import { AvatarImage } from './DefaultAvatar';
 
 interface PlayerModalProps {
@@ -223,18 +238,21 @@ export function PlayerModal({
   const [episodio, setEpisodio] = useState<number>(target?.episodio || 1);
   const [episodes, setEpisodes] = useState<EpisodeSummary[]>(target?.episodes || []);
 
+  const isExplicitUnifiedOrig = !target?.preferredServerId || target.preferredServerId === 'html5-orig';
   const [serverGroup, setServerGroup] = useState<ServerGroup>(() =>
-    target?.directVideoUrl
+    target?.directVideoUrl || isExplicitUnifiedOrig || target?.preferredServerId?.startsWith('html5-')
       ? 'direct'
       : getProviderLocation(target?.preferredServerId || defaultProvider).serverGroup
   );
-  const [serverIdx, setServerIdx] = useState<number>(() =>
-    target?.directVideoUrl
-      ? 0
-      : getProviderLocation(target?.preferredServerId || defaultProvider).serverIdx
-  );
+  const [serverIdx, setServerIdx] = useState<number>(() => {
+    if (target?.directVideoUrl || isExplicitUnifiedOrig) return 0;
+    if (target?.preferredServerId?.startsWith('html5-')) {
+      return HTML5_PRESETS.find((p) => p.id === target.preferredServerId)?.serverIdx ?? 0;
+    }
+    return getProviderLocation(target?.preferredServerId || defaultProvider).serverIdx;
+  });
 
-  // Direct HTML5 stream + subtitles per preset
+  // Direct HTML5 stream + subtitles per preset & unified multi-audio resolve state
   const [directUrlInput, setDirectUrlInput] = useState<string>(
     sanitizeDirectStreamUrl(target?.directVideoUrl || '')
   );
@@ -260,17 +278,29 @@ export function PlayerModal({
   const [originalLanguage, setOriginalLanguage] = useState<string>(
     target?.itemMeta?.original_language || ''
   );
+  const [activeAudioGroup, setActiveAudioGroup] = useState<AudioDubGroup>('orig');
+  const [resolvedBundle, setResolvedBundle] = useState<MovieResolveResponse | null>(null);
+  const resolvedBundleRef = useRef<MovieResolveResponse | null>(null);
   const [availableMirrors, setAvailableMirrors] = useState<Html5MirrorOption[]>([]);
   const [activeMirrorId, setActiveMirrorId] = useState<string>('');
   const [availableSubtitles, setAvailableSubtitles] = useState<Html5SubtitleOption[]>([]);
   const [activeSubtitleId, setActiveSubtitleId] = useState<string>('');
-  const [activeSubtitleLang, setActiveSubtitleLang] = useState<'ar' | 'es'>('ar');
+  const [activeSubtitleLang, setActiveSubtitleLang] = useState<'ar' | 'es'>('es');
+  const [subtitlesUserEnabled, setSubtitlesUserEnabled] = useState<boolean>(false);
+  const [parsedSubCues, setParsedSubCues] = useState<SubtitleCue[]>([]);
+  const [subFontSize, setSubFontSize] = useState<number>(20);
+  const [subBgOpacity, setSubBgOpacity] = useState<number>(0.78);
+  const [subOffsetSec, setSubOffsetSec] = useState<number>(0);
+  const [localSubLabel, setLocalSubLabel] = useState<string>('');
+  const [controlsVisible, setControlsVisible] = useState<boolean>(true);
+  const [subSettingsOpen, setSubSettingsOpen] = useState<boolean>(false);
+  const [audioMenuOpen, setAudioMenuOpen] = useState<boolean>(false);
+  const [videoMuted, setVideoMuted] = useState<boolean>(false);
   const [spanishMirrors, setSpanishMirrors] = useState<SpanishMirrorOption[]>([]);
   const [spanishLangFilter, setSpanishLangFilter] = useState<'ALL' | 'LAT' | 'ESP'>('ALL');
   const [loadingSpanishMirrors, setLoadingSpanishMirrors] = useState<boolean>(false);
   const [activeSpanishMirrorUrl, setActiveSpanishMirrorUrl] = useState<string>('');
   const [activeSpanishMirrorLabel, setActiveSpanishMirrorLabel] = useState<string>('');
-  const [resolvedTrackSrc, setResolvedTrackSrc] = useState<string>('');
   const [resolvingWorkerPreset, setResolvingWorkerPreset] = useState<boolean>(false);
   const [showManualDirectForm, setShowManualDirectForm] = useState<boolean>(false);
   const [autoFallbackNotice, setAutoFallbackNotice] = useState<string>('');
@@ -282,10 +312,14 @@ export function PlayerModal({
   const activeSubtitleUrlRef = useRef<string>(sanitizeHttpUrl(target?.directSubtitleUrl || ''));
   const displayClockSecRef = useRef<number>(target?.resumeSeconds || 0);
   const desiredResumeSecRef = useRef<number>(target?.resumeSeconds || 0);
+  const pendingResumeSecondsRef = useRef<number | null>(null);
+  const cdnRefreshAttemptedRef = useRef<boolean>(false);
   const streamHealthyRef = useRef<boolean>(false);
   const startupWatchdogTimerRef = useRef<number | null>(null);
   const stallWatchdogTimerRef = useRef<number | null>(null);
-  const rotateToNextMirrorRef = useRef<(failedUrl: string, reason: 'hls' | 'video' | 'slow') => void>(
+  const controlsHideTimerRef = useRef<number | null>(null);
+  const localSubFileInputRef = useRef<HTMLInputElement | null>(null);
+  const rotateToNextMirrorRef = useRef<(failedUrl: string, reason: 'hls' | 'video' | 'slow' | 'expired') => void>(
     () => {}
   );
 
@@ -390,7 +424,7 @@ export function PlayerModal({
 
   const activeHtml5Preset = useMemo(() => getHtml5PresetByIdx(serverIdx), [serverIdx]);
 
-  // Sync local state when opening a new solo target
+  // Sync local state when opening a new solo target (default = HTML5 Original Audio, subtitles OFF/clean)
   useEffect(() => {
     if (!target || isWatchRoom) return;
     setTipo(target.tipo);
@@ -405,9 +439,31 @@ export function PlayerModal({
     const safeVideo = sanitizeDirectStreamUrl(target.directVideoUrl || '');
     const safeSub = sanitizeHttpUrl(target.directSubtitleUrl || '');
     const isDirect = Boolean(safeVideo);
-    const initialLoc = getProviderLocation(target.preferredServerId || defaultProvider);
-    setServerGroup(isDirect ? 'direct' : initialLoc.serverGroup);
-    setServerIdx(isDirect ? 0 : initialLoc.serverIdx);
+    const pref = target.preferredServerId || 'html5-orig';
+    const isUnified = pref === 'html5-orig';
+    const html5PresetMatch = HTML5_PRESETS.find((p) => p.id === pref);
+
+    if (isDirect || isUnified) {
+      setServerGroup('direct');
+      setServerIdx(0);
+    } else if (html5PresetMatch) {
+      setServerGroup('direct');
+      setServerIdx(html5PresetMatch.serverIdx);
+    } else {
+      const initialLoc = getProviderLocation(pref || defaultProvider);
+      setServerGroup(initialLoc.serverGroup);
+      setServerIdx(initialLoc.serverIdx);
+    }
+
+    setActiveAudioGroup(
+      html5PresetMatch?.modeKey === 'dub-es-alt'
+        ? 'es-cast'
+        : html5PresetMatch?.modeKey?.startsWith('dub-es')
+          ? 'es-lat'
+          : 'orig'
+    );
+    setResolvedBundle(null);
+    resolvedBundleRef.current = null;
     setActiveDirectUrl(safeVideo);
     setActiveSubtitleUrl(safeSub);
     setDirectUrlInput(safeVideo);
@@ -418,13 +474,23 @@ export function PlayerModal({
     setActiveMirrorId('');
     setAvailableSubtitles([]);
     setActiveSubtitleId('');
-    setActiveSubtitleLang('ar');
+    setActiveSubtitleLang('es');
+    // Leave screen clean on open until the user selects a subtitle track or preset with subs
+    setSubtitlesUserEnabled(Boolean(safeSub) || Boolean(html5PresetMatch && html5PresetMatch.subtitleEnabled));
+    setParsedSubCues([]);
+    setLocalSubLabel('');
+    setSubOffsetSec(0);
+    setSubSettingsOpen(false);
+    setAudioMenuOpen(false);
+    setControlsVisible(true);
     setHlsAudioTracks([]);
     setSelectedAudioTrack(-1);
     setSpanishMirrors([]);
     setActiveSpanishMirrorUrl('');
     setActiveSpanishMirrorLabel('');
     failedMirrorUrlsRef.current.clear();
+    cdnRefreshAttemptedRef.current = false;
+    pendingResumeSecondsRef.current = null;
     autoExtractKeyRef.current = '';
 
     const startSec = Math.max(0, target.resumeSeconds || 0);
@@ -587,59 +653,64 @@ export function PlayerModal({
     return spanishMirrors.filter((m) => m.lang === spanishLangFilter);
   }, [spanishMirrors, spanishLangFilter]);
 
-  // Convert external .srt or pass through .vtt to browser-ready subtitle track
+  // Fetch & parse active VTT/SRT subtitle cues in memory for custom HTML #player-sub-overlay
   useEffect(() => {
     if (trackBlobUrlRef.current) {
       URL.revokeObjectURL(trackBlobUrlRef.current);
       trackBlobUrlRef.current = null;
     }
+    if (activeSubtitleId === 'local-file') {
+      return;
+    }
     const cleanSub = sanitizeHttpUrl(activeSubtitleUrl);
-    if (serverGroup !== 'direct' || !activeHtml5Preset.subtitleEnabled || !cleanSub) {
-      setResolvedTrackSrc('');
+    if (serverGroup !== 'direct' || !subtitlesUserEnabled || !cleanSub) {
+      setParsedSubCues([]);
       return;
     }
 
     let cancelled = false;
-    if (/\.srt(\?|$)/i.test(cleanSub)) {
-      fetch(cleanSub)
-        .then((res) => (res.ok ? res.text() : Promise.reject(new Error('srt-fetch-failed'))))
-        .then((text) => {
-          if (cancelled) return;
-          const vtt = convertSrtToVtt(text);
-          const blobUrl = URL.createObjectURL(new Blob([vtt], { type: 'text/vtt;charset=utf-8' }));
-          trackBlobUrlRef.current = blobUrl;
-          setResolvedTrackSrc(blobUrl);
-        })
-        .catch(() => {
-          if (!cancelled) setResolvedTrackSrc(cleanSub);
-        });
-    } else {
-      setResolvedTrackSrc(cleanSub);
-    }
+    fetch(cleanSub)
+      .then((res) => (res.ok ? res.text() : Promise.reject(new Error('sub-fetch-failed'))))
+      .then((rawText) => {
+        if (cancelled) return;
+        const vttText = /^WEBVTT/i.test(rawText.trim()) ? rawText : convertSrtToVtt(rawText);
+        const cues = parseWebVttCuesClient(vttText);
+        setParsedSubCues(cues);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setParsedSubCues([]);
+      });
 
     return () => {
       cancelled = true;
-      if (trackBlobUrlRef.current) {
-        URL.revokeObjectURL(trackBlobUrlRef.current);
-        trackBlobUrlRef.current = null;
-      }
     };
-  }, [serverGroup, activeSubtitleUrl, activeHtml5Preset.subtitleEnabled, activeHtml5Preset.serverIdx]);
+  }, [serverGroup, activeSubtitleUrl, activeSubtitleId, subtitlesUserEnabled]);
 
-  // Enforce active <track> mode matching selected HTML5 preset
+  const activeOverlayCues = useMemo(() => {
+    if (!subtitlesUserEnabled || parsedSubCues.length === 0) return [];
+    return getActiveSubtitleCues(parsedSubCues, displayClockSec, subOffsetSec);
+  }, [subtitlesUserEnabled, parsedSubCues, displayClockSec, subOffsetSec]);
+
+  const revealControlsTemporarily = useCallback(() => {
+    setControlsVisible(true);
+    if (controlsHideTimerRef.current !== null) {
+      window.clearTimeout(controlsHideTimerRef.current);
+    }
+    controlsHideTimerRef.current = window.setTimeout(() => {
+      if (videoRef.current && !videoRef.current.paused) {
+        setControlsVisible(false);
+      }
+    }, 3200);
+  }, []);
+
   useEffect(() => {
-    const vid = videoRef.current;
-    if (!vid || serverGroup !== 'direct') return;
-    const syncTracks = () => {
-      const tracks = vid.textTracks;
-      for (let i = 0; i < tracks.length; i += 1) {
-        tracks[i].mode = activeHtml5Preset.subtitleEnabled && resolvedTrackSrc ? 'showing' : 'disabled';
+    return () => {
+      if (controlsHideTimerRef.current !== null) {
+        window.clearTimeout(controlsHideTimerRef.current);
       }
     };
-    syncTracks();
-    const t = window.setTimeout(syncTracks, 250);
-    return () => window.clearTimeout(t);
-  }, [serverGroup, resolvedTrackSrc, activeHtml5Preset.subtitleEnabled, activeHtml5Preset.serverIdx]);
+  }, []);
 
   const clearStreamWatchdogs = useCallback(() => {
     if (startupWatchdogTimerRef.current !== null) {
@@ -749,8 +820,9 @@ export function PlayerModal({
         capLevelToPlayerSize: false,
         maxBufferLength: 60,
         maxMaxBufferLength: 120,
-        manifestLoadingTimeOut: 6000,
-        fragLoadingTimeOut: 8000,
+        manifestLoadingTimeOut: 4500,
+        levelLoadingTimeOut: 5000,
+        fragLoadingTimeOut: 7000,
       });
       hlsRef.current = hls;
       hls.loadSource(streamUrl);
@@ -760,20 +832,37 @@ export function PlayerModal({
         syncOriginalHlsAudio(hls);
         const levels = data.levels || [];
         if (levels.length > 0) {
-          let bestIdx = 0;
-          let maxHeight = 0;
+          // Filter out HEVC / H.265 / 10-bit levels that render black screen in browsers
+          const { playable, rejectedHevcCount } = filterPlayableHlsLevels(levels);
+          if (playable.length === 0 && rejectedHevcCount > 0) {
+            clearStreamWatchdogs();
+            hls.destroy();
+            if (hlsRef.current === hls) hlsRef.current = null;
+            rotateToNextMirrorRef.current(streamUrl, 'hls');
+            return;
+          }
+
+          const targetList =
+            playable.length > 0
+              ? playable
+              : levels.map((lvl, index) => ({
+                  level: lvl,
+                  index,
+                  height: lvl.height || 0,
+                  isH264: false,
+                }));
+
+          const topEntry = targetList[0];
+          const bestIdx = topEntry ? topEntry.index : 0;
+          const maxHeight = topEntry ? topEntry.height : 0;
           const uniqueHeights = new Map<number, number>();
-          levels.forEach((lvl, idx) => {
-            const h = lvl.height || 0;
-            if (h > maxHeight) {
-              maxHeight = h;
-              bestIdx = idx;
-            }
-            if (h > 0 && !uniqueHeights.has(h)) {
-              uniqueHeights.set(h, idx);
+          targetList.forEach(({ index, height }) => {
+            if (height > 0 && !uniqueHeights.has(height)) {
+              uniqueHeights.set(height, index);
             }
           });
-          // Force highest quality level by default
+
+          // Force highest playable H.264 level by default
           hls.currentLevel = bestIdx;
           hls.nextLevel = bestIdx;
           setSelectedHlsLevel(bestIdx);
@@ -788,6 +877,16 @@ export function PlayerModal({
               label: height >= 2160 ? `4K (${height}p)` : `${height}p HD`,
             }));
           setHlsQualities(opts);
+        }
+
+        const pendingSec = pendingResumeSecondsRef.current;
+        if (pendingSec !== null && pendingSec > 0 && vid) {
+          runWithRemoteSyncGuard(() => {
+            vid.currentTime = pendingSec;
+            setDisplayClockSec(pendingSec);
+          });
+          pendingResumeSecondsRef.current = null;
+          safePlayVideo(vid);
         }
       });
 
@@ -810,6 +909,14 @@ export function PlayerModal({
       });
       hls.on(Hls.Events.ERROR, (_evt, data) => {
         if (!data.fatal) return;
+        const statusCode = Number((data.response as { code?: number } | undefined)?.code || 0);
+        if (statusCode === 403 || statusCode === 410) {
+          clearStreamWatchdogs();
+          hls.destroy();
+          if (hlsRef.current === hls) hlsRef.current = null;
+          rotateToNextMirrorRef.current(streamUrl, 'expired');
+          return;
+        }
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 1) {
           netRetries += 1;
           hls.startLoad();
@@ -820,7 +927,6 @@ export function PlayerModal({
           hls.recoverMediaError();
           return;
         }
-        // Unrecoverable HLS stream error -> try next verified mirror, then Embed fallback (except sub-ar-pro)
         clearStreamWatchdogs();
         hls.destroy();
         if (hlsRef.current === hls) hlsRef.current = null;
@@ -850,6 +956,8 @@ export function PlayerModal({
     originalLanguage,
     clearStreamWatchdogs,
     hasUntriedMirrorFor,
+    runWithRemoteSyncGuard,
+    safePlayVideo,
   ]);
 
   // Apply remote Watch2Together state onto local state + <video>
@@ -1450,7 +1558,288 @@ export function PlayerModal({
     toggleStageFullscreen,
   ]);
 
-  // Extract stream + ES/AR subtitle via Cloudflare Worker /api/html5 with seamless Embed fallback
+  const applyBundleAudioSelection = useCallback(
+    (
+      bundle: MovieResolveResponse,
+      desiredGroup: AudioDubGroup,
+      opts?: {
+        preserveClock?: boolean;
+        syncToRoom?: boolean;
+        enableSubsOverride?: boolean;
+        preferredPresetIdx?: number;
+      }
+    ) => {
+      resolvedBundleRef.current = bundle;
+      setResolvedBundle(bundle);
+      if (bundle.imdbId && !imdbId) setImdbId(bundle.imdbId);
+
+      const mappedSubs: Html5SubtitleOption[] = (bundle.subtitles || []).map((s) => ({
+        id: s.id,
+        label: s.label,
+        lang: s.lang,
+        url: s.url,
+        sourceName: s.sourceName,
+        autoTranslated: s.autoTranslated,
+      }));
+      setAvailableSubtitles(mappedSubs);
+
+      let effectiveGroup: AudioDubGroup = desiredGroup;
+      let matchingTracks = bundle.tracks.filter((t) => t.audio === effectiveGroup);
+      if (matchingTracks.length === 0 && effectiveGroup !== 'orig') {
+        matchingTracks = bundle.tracks.filter((t) => t.audio === 'orig');
+        if (matchingTracks.length > 0) effectiveGroup = 'orig';
+      }
+      if (matchingTracks.length === 0 && bundle.tracks.length > 0) {
+        effectiveGroup = bundle.tracks[0].audio;
+        matchingTracks = bundle.tracks.filter((t) => t.audio === effectiveGroup);
+      }
+
+      const mappedMirrors: Html5MirrorOption[] = matchingTracks
+        .map((t) => ({
+          id: t.id,
+          label: `${t.sourceName}${t.quality ? ` · ${t.quality}` : ''}`,
+          videoUrl: sanitizeDirectStreamUrl(t.streamUrl),
+          subtitleUrl: sanitizeHttpUrl(t.subtitleUrl || ''),
+          sourceName: t.sourceName,
+          lang: t.audio === 'orig' ? 'ORIG' : t.audio === 'es-cast' ? 'ESP' : 'LAT',
+          qualityLabel: t.quality,
+          latencyMs: t.latencyMs,
+          directAccess: t.directAccess,
+          cleanRaw: t.cleanRaw,
+          audioGroup: t.audio,
+          kind: t.kind,
+        }))
+        .filter((m) => Boolean(m.videoUrl));
+
+      if (mappedMirrors.length === 0) {
+        setAvailableMirrors([]);
+        setActiveMirrorId('');
+        setActiveDirectUrl('');
+        setDirectUrlInput('');
+        setServerGroup('direct');
+        return false;
+      }
+
+      const primary = mappedMirrors[0];
+      if (opts?.preserveClock) {
+        const curSec =
+          videoRef.current && Number.isFinite(videoRef.current.currentTime)
+            ? videoRef.current.currentTime
+            : displayClockSecRef.current;
+        pendingResumeSecondsRef.current = Math.max(0, Math.floor(curSec));
+        desiredResumeSecRef.current = Math.max(0, Math.floor(curSec));
+      }
+
+      const targetPresetIdx =
+        typeof opts?.preferredPresetIdx === 'number'
+          ? opts.preferredPresetIdx
+          : effectiveGroup === 'es-cast'
+            ? 3
+            : effectiveGroup === 'es-lat'
+              ? 2
+              : 0;
+      const preset = getHtml5PresetByIdx(targetPresetIdx);
+
+      // Anti-double-subtitle rule: switching to Spanish dub disables external subs unless re-enabled manually.
+      // Opening in Original audio stays clean until the user enables subtitles or opens a sub preset.
+      let nextSubEnabled = subtitlesUserEnabled;
+      if (typeof opts?.enableSubsOverride === 'boolean') {
+        nextSubEnabled = opts.enableSubsOverride;
+      } else if (effectiveGroup === 'es-lat' || effectiveGroup === 'es-cast') {
+        nextSubEnabled = false;
+      }
+      setSubtitlesUserEnabled(nextSubEnabled);
+
+      const defaultSub =
+        mappedSubs.find((s) =>
+          isArabicPresetMode(preset.modeKey) ? s.lang === 'ar' : s.lang === 'es'
+        ) || mappedSubs[0];
+      if (activeSubtitleId !== 'local-file') {
+        setActiveSubtitleId(defaultSub?.id || '');
+        setActiveSubtitleLang(defaultSub?.lang || 'es');
+        const subUrl = defaultSub?.url || primary.subtitleUrl || '';
+        setActiveSubtitleUrl(subUrl);
+        setSubtitleUrlInput(subUrl);
+      }
+
+      setActiveAudioGroup(effectiveGroup);
+      setServerGroup('direct');
+      setServerIdx(preset.serverIdx);
+      setEmbedSubLangOverride('');
+      setActiveSpanishMirrorUrl('');
+      setActiveSpanishMirrorLabel('');
+      setAvailableMirrors(mappedMirrors);
+      setActiveMirrorId(primary.id);
+      setActiveDirectUrl(primary.videoUrl);
+      setDirectUrlInput(primary.videoUrl);
+      setAutoFallbackNotice('');
+      setPresetStreams((prev) => ({
+        ...prev,
+        [preset.serverIdx]: {
+          videoUrl: primary.videoUrl,
+          subtitleUrl: defaultSub?.url || '',
+          subtitleLang: defaultSub?.lang || 'es',
+          subtitleMirrors: mappedSubs,
+          mirrors: mappedMirrors,
+        },
+      }));
+      resumeAppliedRef.current = false;
+
+      if (opts?.syncToRoom !== false) {
+        const audioTag =
+          effectiveGroup === 'es-cast'
+            ? 'Español Castellano'
+            : effectiveGroup === 'es-lat'
+              ? 'Español Latino'
+              : 'Audio Original';
+        void broadcastRoomUpdate({
+          isPlaying: true,
+          positionSeconds: opts?.preserveClock
+            ? Math.max(0, Math.floor(displayClockSecRef.current))
+            : displayClockSec,
+          durationSeconds,
+          serverGroup: 'direct',
+          serverIdx: preset.serverIdx,
+          serverLabel: `BY_MONTA · ${audioTag}`,
+          serverUrl: primary.videoUrl,
+          subtitleUrl: nextSubEnabled ? defaultSub?.url || '' : '',
+          season: temporada,
+          episode: episodio,
+        });
+      }
+      return true;
+    },
+    [
+      imdbId,
+      subtitlesUserEnabled,
+      activeSubtitleId,
+      displayClockSec,
+      durationSeconds,
+      temporada,
+      episodio,
+    ]
+  );
+
+  // Unified fast extraction (/api/movie/resolve) with localStorage SWR cache & HTML5-first behavior
+  const extractUnifiedStreams = useCallback(
+    async (opts?: {
+      fresh?: boolean;
+      seasonOverride?: number;
+      episodeOverride?: number;
+      desiredAudio?: AudioDubGroup;
+      enableSubsOverride?: boolean;
+      preferredPresetIdx?: number;
+    }) => {
+      if (!tmdbId || !canPlay) return;
+      const targetSeason = opts?.seasonOverride ?? temporada;
+      const targetEp = opts?.episodeOverride ?? episodio;
+      const desiredAudio = opts?.desiredAudio ?? activeAudioGroup;
+      const reqId = ++extractReqSeqRef.current;
+
+      setAutoFallbackNotice('');
+      failedMirrorUrlsRef.current.clear();
+
+      const cacheKey = buildMovieResolveCacheKey({
+        tipo,
+        tmdbId,
+        season: targetSeason,
+        episode: targetEp,
+        origLang: originalLanguage,
+      });
+
+      let servedFromCache = false;
+      if (!opts?.fresh) {
+        const swr = readMovieResolveSwrCache(cacheKey);
+        if (swr) {
+          const applied = applyBundleAudioSelection(swr.data, desiredAudio, {
+            preserveClock: Boolean(opts?.fresh),
+            enableSubsOverride: opts?.enableSubsOverride,
+            preferredPresetIdx: opts?.preferredPresetIdx,
+          });
+          if (applied) {
+            servedFromCache = true;
+            setResolvingWorkerPreset(false);
+            if (!swr.isStale) return;
+          }
+        }
+      }
+
+      if (!servedFromCache) {
+        setResolvingWorkerPreset(true);
+      }
+
+      try {
+        const bundle = await resolveMovieBundle({
+          tipo,
+          tmdbId,
+          season: targetSeason,
+          episode: targetEp,
+          imdbId,
+          title: titulo,
+          origLang: originalLanguage,
+          fresh: opts?.fresh,
+        });
+
+        if (extractReqSeqRef.current !== reqId) return;
+
+        if (bundle && bundle.status === 'ready' && bundle.tracks.length > 0) {
+          if (servedFromCache && streamHealthyRef.current && !opts?.fresh) {
+            // Silently refresh cached bundle metadata without interrupting active playback
+            resolvedBundleRef.current = bundle;
+            setResolvedBundle(bundle);
+            return;
+          }
+          applyBundleAudioSelection(bundle, desiredAudio, {
+            preserveClock: Boolean(opts?.fresh),
+            enableSubsOverride: opts?.enableSubsOverride,
+            preferredPresetIdx: opts?.preferredPresetIdx,
+          });
+          return;
+        }
+
+        if (!servedFromCache) {
+          setAvailableMirrors([]);
+          setActiveMirrorId('');
+          setActiveDirectUrl('');
+          setDirectUrlInput('');
+          setServerGroup('direct');
+          if (bundle?.subtitles && bundle.subtitles.length > 0) {
+            setAvailableSubtitles(
+              bundle.subtitles.map((s) => ({
+                id: s.id,
+                label: s.label,
+                lang: s.lang,
+                url: s.url,
+                sourceName: s.sourceName,
+                autoTranslated: s.autoTranslated,
+              }))
+            );
+          }
+          setAutoFallbackNotice(
+            'No se encontró un stream MP4/HLS directo en este momento. Puedes reintentar o usar el botón manual "Abrir respaldo Embed".'
+          );
+        }
+      } finally {
+        if (extractReqSeqRef.current === reqId) {
+          setResolvingWorkerPreset(false);
+        }
+      }
+    },
+    [
+      tmdbId,
+      canPlay,
+      temporada,
+      episodio,
+      activeAudioGroup,
+      tipo,
+      originalLanguage,
+      imdbId,
+      titulo,
+      applyBundleAudioSelection,
+    ]
+  );
+
+  // Extract explicit legacy preset (#1-#6) keeping HTML5-first behavior (manual Embed fallback only)
   const extractHtml5Preset = useCallback(
     async (
       presetIdx: number,
@@ -1477,15 +1866,12 @@ export function PlayerModal({
           mode: preset.modeKey,
         });
 
-        // Ignore stale response if user already switched server tabs
         if (extractReqSeqRef.current !== reqId) return;
 
-        const subOptions = preset.subtitleEnabled ? workerRes?.subtitleMirrors || [] : [];
+        const subOptions = workerRes?.subtitleMirrors || [];
         const resolvedSubLang: 'ar' | 'es' =
           workerRes?.subtitleLang || (isArabicPresetMode(preset.modeKey) ? 'ar' : 'es');
-        const nextSubUrl = preset.subtitleEnabled
-          ? subOptions[0]?.url || workerRes?.subtitleUrl || ''
-          : '';
+        const nextSubUrl = subOptions[0]?.url || workerRes?.subtitleUrl || '';
 
         const cleanExtractedVideo = sanitizeDirectStreamUrl(workerRes?.videoUrl || '');
         if (workerRes && workerRes.status === 'ready' && cleanExtractedVideo) {
@@ -1506,19 +1892,29 @@ export function PlayerModal({
                   },
                 ];
           const primaryMirror = finalMirrors[0];
+          const nextAudioGroup: AudioDubGroup =
+            preset.modeKey === 'dub-es-alt'
+              ? 'es-cast'
+              : isDubPreset(preset.modeKey)
+                ? 'es-lat'
+                : 'orig';
 
+          setActiveAudioGroup(nextAudioGroup);
+          setSubtitlesUserEnabled(preset.subtitleEnabled);
           setServerGroup('direct');
           setServerIdx(preset.serverIdx);
           setEmbedSubLangOverride('');
           setAvailableMirrors(finalMirrors);
           setActiveMirrorId(primaryMirror.id);
           setAvailableSubtitles(subOptions);
-          setActiveSubtitleId(subOptions[0]?.id || '');
-          setActiveSubtitleLang(resolvedSubLang);
+          if (activeSubtitleId !== 'local-file') {
+            setActiveSubtitleId(subOptions[0]?.id || '');
+            setActiveSubtitleLang(resolvedSubLang);
+            setActiveSubtitleUrl(nextSubUrl);
+            setSubtitleUrlInput(nextSubUrl);
+          }
           setActiveDirectUrl(cleanExtractedVideo);
-          setActiveSubtitleUrl(nextSubUrl);
           setDirectUrlInput(cleanExtractedVideo);
-          setSubtitleUrlInput(nextSubUrl);
           setPresetStreams((prev) => ({
             ...prev,
             [preset.serverIdx]: {
@@ -1544,7 +1940,7 @@ export function PlayerModal({
             serverIdx: preset.serverIdx,
             serverLabel: preset.nombre,
             serverUrl: cleanExtractedVideo,
-            subtitleUrl: nextSubUrl,
+            subtitleUrl: preset.subtitleEnabled ? nextSubUrl : '',
             season: targetSeason,
             episode: targetEp,
           });
@@ -1554,75 +1950,80 @@ export function PlayerModal({
         setAvailableMirrors([]);
         setActiveMirrorId('');
         setAvailableSubtitles(subOptions);
-        setActiveSubtitleId(subOptions[0]?.id || '');
-        setActiveSubtitleLang(resolvedSubLang);
-        if (nextSubUrl) {
-          setActiveSubtitleUrl(nextSubUrl);
-          setSubtitleUrlInput(nextSubUrl);
-        }
-
-        if (opts.allowFallback && preset.modeKey !== 'sub-ar-pro') {
-          const requestedId =
-            workerRes?.fallbackProviderId ||
-            getDefaultFallbackProviderId(preset.modeKey, Boolean(imdbId));
-          const requestedLoc = getProviderLocation(requestedId);
-          const resolvedProv =
-            requestedLoc.provider.requiresImdb && !imdbId
-              ? getProviderById('vimeus-es')
-              : requestedLoc.provider;
-          const loc = getProviderLocation(resolvedProv.id);
-
-          let fallbackUrl = resolveProviderUrl(
-            loc.provider,
-            tipo,
-            tmdbId,
-            targetSeason,
-            targetEp,
-            imdbId
-          );
-          if (isArabicPresetMode(preset.modeKey) && loc.provider.id === 'vidsrc-sh') {
-            setEmbedSubLangOverride('ar');
-            fallbackUrl = fallbackUrl.replace('ds_lang=es', 'ds_lang=ar');
-          } else {
-            setEmbedSubLangOverride('');
+        if (activeSubtitleId !== 'local-file') {
+          setActiveSubtitleId(subOptions[0]?.id || '');
+          setActiveSubtitleLang(resolvedSubLang);
+          if (nextSubUrl) {
+            setActiveSubtitleUrl(nextSubUrl);
+            setSubtitleUrlInput(nextSubUrl);
           }
-
-          setActiveDirectUrl('');
-          setDirectUrlInput('');
-          setServerGroup(loc.serverGroup);
-          setServerIdx(loc.serverIdx);
-          setAutoFallbackNotice(
-            `Sin enlace HTML5 directo disponible ahora para este título; reproduciendo respaldo ${loc.provider.nombre} automáticamente.`
-          );
-
-          broadcastRoomUpdate({
-            isPlaying: true,
-            positionSeconds: displayClockSec,
-            durationSeconds,
-            serverGroup: loc.serverGroup,
-            serverIdx: loc.serverIdx,
-            serverLabel: loc.provider.nombre,
-            serverUrl: fallbackUrl,
-            subtitleUrl: nextSubUrl,
-            season: targetSeason,
-            episode: targetEp,
-          });
-        } else if (preset.modeKey === 'sub-ar-pro') {
-          setActiveDirectUrl('');
-          setDirectUrlInput('');
-          setServerGroup('direct');
-          setServerIdx(preset.serverIdx);
-          setAutoFallbackNotice(
-            'No se pudo extraer un stream HTML5 directo sin anuncios en este intento. Pulsa Reintentar HTML5 (no se abrirán embeds con anuncios).'
-          );
         }
+        setActiveDirectUrl('');
+        setDirectUrlInput('');
+        setServerGroup('direct');
+        setServerIdx(preset.serverIdx);
+        setAutoFallbackNotice(
+          'Sin stream HTML5 directo disponible en este momento. Pulsa Reintentar o usa "Abrir respaldo Embed".'
+        );
       } finally {
         if (extractReqSeqRef.current === reqId) {
           setResolvingWorkerPreset(false);
         }
       }
     },
-    [tmdbId, tipo, temporada, episodio, imdbId, displayClockSec, durationSeconds, titulo, originalLanguage, canPlay]
+    [
+      tmdbId,
+      tipo,
+      temporada,
+      episodio,
+      imdbId,
+      displayClockSec,
+      durationSeconds,
+      titulo,
+      originalLanguage,
+      canPlay,
+      activeSubtitleId,
+    ]
+  );
+
+  // Seamless audio switch (Original <-> Español Latino <-> Castellano) without losing playback second
+  const switchAudioTrack = useCallback(
+    async (audioGroup: AudioDubGroup) => {
+      if (!canPlay) {
+        onOpenPremium();
+        return;
+      }
+      setAudioMenuOpen(false);
+      const curSec = Math.max(
+        0,
+        Math.floor(
+          videoRef.current && Number.isFinite(videoRef.current.currentTime)
+            ? videoRef.current.currentTime
+            : displayClockSecRef.current
+        )
+      );
+      pendingResumeSecondsRef.current = curSec;
+      desiredResumeSecRef.current = curSec;
+      failedMirrorUrlsRef.current.clear();
+
+      const bundle = resolvedBundleRef.current;
+      if (bundle && bundle.tracks.some((t) => t.audio === audioGroup)) {
+        applyBundleAudioSelection(bundle, audioGroup, {
+          preserveClock: true,
+          syncToRoom: true,
+        });
+        return;
+      }
+
+      if (audioGroup === 'es-lat' || audioGroup === 'es-cast') {
+        setSubtitlesUserEnabled(false);
+      }
+      await extractUnifiedStreams({
+        desiredAudio: audioGroup,
+        fresh: Boolean(bundle && bundle.tracks.length > 0),
+      });
+    },
+    [canPlay, onOpenPremium, applyBundleAudioSelection, extractUnifiedStreams]
   );
 
   // Keep refs synchronized for HLS / <video> error rotation without re-mounting HLS
@@ -1638,8 +2039,28 @@ export function PlayerModal({
     displayClockSecRef.current = displayClockSec;
   }, [displayClockSec]);
 
-  rotateToNextMirrorRef.current = (failedUrl: string, reason: 'hls' | 'video' | 'slow') => {
+  rotateToNextMirrorRef.current = (
+    failedUrl: string,
+    reason: 'hls' | 'video' | 'slow' | 'expired'
+  ) => {
     clearStreamWatchdogs();
+    const curSec = Math.max(
+      0,
+      Math.floor(
+        videoRef.current && Number.isFinite(videoRef.current.currentTime)
+          ? videoRef.current.currentTime
+          : displayClockSecRef.current
+      )
+    );
+
+    if (reason === 'expired' && !cdnRefreshAttemptedRef.current) {
+      cdnRefreshAttemptedRef.current = true;
+      pendingResumeSecondsRef.current = curSec;
+      desiredResumeSecRef.current = curSec;
+      void extractUnifiedStreams({ fresh: true, desiredAudio: activeAudioGroup });
+      return;
+    }
+
     const normalizedFail = sanitizeDirectStreamUrl(failedUrl);
     if (normalizedFail) {
       failedMirrorUrlsRef.current.add(normalizedFail);
@@ -1650,14 +2071,15 @@ export function PlayerModal({
     });
     if (nextMirror) {
       const nextUrl = sanitizeDirectStreamUrl(nextMirror.videoUrl);
-      const nextSub = activeHtml5Preset.subtitleEnabled
+      const nextSub = subtitlesUserEnabled
         ? sanitizeHttpUrl(nextMirror.subtitleUrl || activeSubtitleUrlRef.current)
         : '';
-      desiredResumeSecRef.current = displayClockSecRef.current;
+      pendingResumeSecondsRef.current = curSec;
+      desiredResumeSecRef.current = curSec;
       setActiveMirrorId(nextMirror.id);
       setActiveDirectUrl(nextUrl);
       setDirectUrlInput(nextUrl);
-      if (nextSub) {
+      if (nextSub && activeSubtitleId !== 'local-file') {
         setActiveSubtitleUrl(nextSub);
         setSubtitleUrlInput(nextSub);
       }
@@ -1669,7 +2091,7 @@ export function PlayerModal({
       resumeAppliedRef.current = false;
       void broadcastRoomUpdate({
         isPlaying: true,
-        positionSeconds: displayClockSecRef.current,
+        positionSeconds: curSec,
         durationSeconds: latestSyncStateRef.current.durationSeconds,
         serverGroup: 'direct',
         serverIdx: activeHtml5Preset.serverIdx,
@@ -1680,46 +2102,35 @@ export function PlayerModal({
       return;
     }
 
-    if (activeHtml5Preset.modeKey === 'sub-ar-pro') {
-      setActiveDirectUrl('');
-      setDirectUrlInput('');
-      setServerGroup('direct');
-      setServerIdx(activeHtml5Preset.serverIdx);
-      setAutoFallbackNotice(
-        'Los espejos HTML5 sin anuncios fallaron al cargar este título. Pulsa Reintentar extracción o prueba otro espejo.'
-      );
-      return;
-    }
-
-    const fallbackId = getDefaultFallbackProviderId(
-      activeHtml5Preset.modeKey,
-      Boolean(imdbId)
-    );
-    const loc = getProviderLocation(fallbackId);
     setActiveDirectUrl('');
     setDirectUrlInput('');
-    setServerGroup(loc.serverGroup);
-    setServerIdx(loc.serverIdx);
+    setServerGroup('direct');
+    setServerIdx(activeHtml5Preset.serverIdx);
     setAutoFallbackNotice(
       reason === 'hls'
-        ? `El stream HTML5 no respondió; reproduciendo respaldo ${loc.provider.nombre} automáticamente.`
-        : `El enlace directo HTML5 falló; reproduciendo respaldo ${loc.provider.nombre} automáticamente.`
+        ? 'El stream HTML5 no respondió (H.264/HLS). Pulsa Reintentar o "Abrir respaldo Embed".'
+        : 'Los espejos HTML5 directos no pudieron reproducir este título. Pulsa Reintentar o "Abrir respaldo Embed".'
     );
   };
 
-  // Automatically extract stream when opening or entering an HTML5 room without stream URL
+  // Automatically resolve unified streams when opening HTML5 player without an active stream URL
   useEffect(() => {
     if (!isOpen || !tmdbId || roomFull || roomNotFound || !canPlay) return;
     if (serverGroup !== 'direct' || activeDirectUrl) return;
     if (isWatchRoom && !roomDoc) return;
-    // Wait briefly for IMDb ID resolution so OpenSubtitles & Embed69 extract accurately
     if (!imdbId && imdbLoading) return;
 
-    const reqKey = `${tmdbId}_${tipo}_${temporada}_${episodio}_${serverIdx}_${imdbId}_${roomId || 'solo'}`;
+    const pref = target?.preferredServerId || 'html5-orig';
+    const isPresetMode = !isWatchRoom && pref !== 'html5-orig' && pref.startsWith('html5-');
+    const reqKey = `${tmdbId}_${tipo}_${temporada}_${episodio}_${serverIdx}_${pref}_${imdbId}_${roomId || 'solo'}`;
     if (autoExtractKeyRef.current === reqKey) return;
     autoExtractKeyRef.current = reqKey;
 
-    void extractHtml5Preset(serverIdx, { allowFallback: true });
+    if (isPresetMode) {
+      void extractHtml5Preset(serverIdx, { allowFallback: false });
+    } else {
+      void extractUnifiedStreams({ desiredAudio: activeAudioGroup });
+    }
   }, [
     isOpen,
     canPlay,
@@ -1737,16 +2148,28 @@ export function PlayerModal({
     isWatchRoom,
     roomDoc,
     roomId,
+    target?.preferredServerId,
+    activeAudioGroup,
     extractHtml5Preset,
+    extractUnifiedStreams,
   ]);
 
-  // Select one of the 6 HTML5 Watch2Together servers (Sub ES / Sub AR / 3x Dub ES / Árabe Pro)
+  // Select one of the 6 HTML5 servers (Sub ES / Sub AR / 3x Dub ES / Árabe Pro)
   const handleSelectHtml5Preset = async (presetIdx: number) => {
     if (!canPlay) {
       onOpenPremium();
       return;
     }
     const preset = getHtml5PresetByIdx(presetIdx);
+    const nextAudioGroup: AudioDubGroup =
+      preset.modeKey === 'dub-es-alt'
+        ? 'es-cast'
+        : isDubPreset(preset.modeKey)
+          ? 'es-lat'
+          : 'orig';
+
+    setActiveAudioGroup(nextAudioGroup);
+    setSubtitlesUserEnabled(preset.subtitleEnabled);
     setServerGroup('direct');
     setServerIdx(preset.serverIdx);
     setAutoFallbackNotice('');
@@ -1757,21 +2180,23 @@ export function PlayerModal({
     const cached = presetStreams[preset.serverIdx];
     const cleanCached = sanitizeDirectStreamUrl(cached?.videoUrl || '');
     if (cleanCached) {
-      const nextSub = preset.subtitleEnabled ? cached.subtitleUrl : '';
+      const nextSub = cached.subtitleUrl || '';
       const cachedMirrors = cached.mirrors || [];
-      const cachedSubs = preset.subtitleEnabled ? cached.subtitleMirrors || [] : [];
+      const cachedSubs = cached.subtitleMirrors || [];
       setAvailableMirrors(cachedMirrors);
       setAvailableSubtitles(cachedSubs);
-      setActiveSubtitleId(cachedSubs[0]?.id || '');
-      setActiveSubtitleLang(cached.subtitleLang || (isArabicPresetMode(preset.modeKey) ? 'ar' : 'es'));
+      if (activeSubtitleId !== 'local-file') {
+        setActiveSubtitleId(cachedSubs[0]?.id || '');
+        setActiveSubtitleLang(cached.subtitleLang || (isArabicPresetMode(preset.modeKey) ? 'ar' : 'es'));
+        setActiveSubtitleUrl(nextSub);
+        setSubtitleUrlInput(nextSub);
+      }
       const matched = cachedMirrors.find(
         (m) => sanitizeDirectStreamUrl(m.videoUrl) === cleanCached
       );
       setActiveMirrorId(matched?.id || cachedMirrors[0]?.id || '');
       setActiveDirectUrl(cleanCached);
-      setActiveSubtitleUrl(nextSub);
       setDirectUrlInput(cleanCached);
-      setSubtitleUrlInput(nextSub);
       broadcastRoomUpdate({
         isPlaying,
         positionSeconds: displayClockSec,
@@ -1780,7 +2205,17 @@ export function PlayerModal({
         serverIdx: preset.serverIdx,
         serverLabel: preset.nombre,
         serverUrl: cleanCached,
-        subtitleUrl: nextSub,
+        subtitleUrl: preset.subtitleEnabled ? nextSub : '',
+      });
+      return;
+    }
+
+    const bundle = resolvedBundleRef.current;
+    if (bundle && bundle.tracks.some((t) => t.audio === nextAudioGroup)) {
+      applyBundleAudioSelection(bundle, nextAudioGroup, {
+        preserveClock: Boolean(activeDirectUrl),
+        enableSubsOverride: preset.subtitleEnabled,
+        preferredPresetIdx: preset.serverIdx,
       });
       return;
     }
@@ -1788,17 +2223,36 @@ export function PlayerModal({
     setAvailableMirrors([]);
     setActiveMirrorId('');
     setAvailableSubtitles([]);
-    setActiveSubtitleId('');
+    if (activeSubtitleId !== 'local-file') {
+      setActiveSubtitleId('');
+    }
     setActiveSpanishMirrorUrl('');
     setActiveSpanishMirrorLabel('');
     setActiveDirectUrl('');
     autoExtractKeyRef.current = `${tmdbId}_${tipo}_${temporada}_${episodio}_${preset.serverIdx}_${imdbId}_${roomId || 'solo'}`;
-    await extractHtml5Preset(preset.serverIdx, { allowFallback: true });
+    await extractHtml5Preset(preset.serverIdx, { allowFallback: false });
+  };
+
+  const handleDisableSubtitles = () => {
+    setSubtitlesUserEnabled(false);
+    setParsedSubCues([]);
+    setLocalSubLabel('');
+    if (activeSubtitleId === 'local-file') {
+      setActiveSubtitleId('');
+    }
+    broadcastRoomUpdate({
+      isPlaying,
+      positionSeconds: displayClockSecRef.current,
+      durationSeconds,
+      subtitleUrl: '',
+    });
   };
 
   const handleSelectHtml5Subtitle = (sub: Html5SubtitleOption) => {
     const cleanSub = sanitizeHttpUrl(sub.url);
     if (!cleanSub) return;
+    setLocalSubLabel('');
+    setSubtitlesUserEnabled(true);
     setActiveSubtitleId(sub.id);
     setActiveSubtitleLang(sub.lang);
     setActiveSubtitleUrl(cleanSub);
@@ -1811,14 +2265,37 @@ export function PlayerModal({
     });
   };
 
+  const handleLocalSubtitleUpload = async (file: File | null | undefined) => {
+    if (!file) return;
+    try {
+      const raw = await file.text();
+      const vttText = /^WEBVTT/i.test(raw.trim()) ? raw : convertSrtToVtt(raw);
+      const cues = parseWebVttCuesClient(vttText);
+      if (cues.length === 0) {
+        onNotify('El archivo de subtítulos no contiene líneas válidas (.srt o .vtt).', 'warning');
+        return;
+      }
+      setActiveSubtitleId('local-file');
+      setActiveSubtitleUrl('');
+      setLocalSubLabel(file.name);
+      setParsedSubCues(cues);
+      setSubtitlesUserEnabled(true);
+      onNotify(`Subtítulos cargados: ${file.name}`, 'success');
+    } catch {
+      onNotify('No se pudo leer el archivo de subtítulos.', 'warning');
+    }
+  };
+
   const handleSelectHtml5Mirror = (mirror: Html5MirrorOption) => {
     const nextUrl = sanitizeDirectStreamUrl(mirror.videoUrl);
     if (!nextUrl) return;
     clearStreamWatchdogs();
     failedMirrorUrlsRef.current.delete(nextUrl);
-    desiredResumeSecRef.current = displayClockSecRef.current;
+    const curSec = Math.max(0, Math.floor(displayClockSecRef.current));
+    pendingResumeSecondsRef.current = curSec;
+    desiredResumeSecRef.current = curSec;
     const preset = activeHtml5Preset;
-    const nextSub = preset.subtitleEnabled
+    const nextSub = subtitlesUserEnabled
       ? sanitizeHttpUrl(mirror.subtitleUrl || activeSubtitleUrl)
       : '';
     setServerGroup('direct');
@@ -1827,7 +2304,7 @@ export function PlayerModal({
     setActiveSpanishMirrorLabel('');
     setActiveDirectUrl(nextUrl);
     setDirectUrlInput(nextUrl);
-    if (nextSub) {
+    if (nextSub && activeSubtitleId !== 'local-file') {
       setActiveSubtitleUrl(nextSub);
       setSubtitleUrlInput(nextSub);
     }
@@ -1843,7 +2320,7 @@ export function PlayerModal({
     resumeAppliedRef.current = false;
     void broadcastRoomUpdate({
       isPlaying: true,
-      positionSeconds: displayClockSec,
+      positionSeconds: curSec,
       durationSeconds,
       serverGroup: 'direct',
       serverIdx: preset.serverIdx,
@@ -1904,7 +2381,7 @@ export function PlayerModal({
   const handleLoadDirectVideo = (e: FormEvent) => {
     e.preventDefault();
     const safeVideo = sanitizeDirectStreamUrl(directUrlInput);
-    const safeSub = activeHtml5Preset.subtitleEnabled ? sanitizeHttpUrl(subtitleUrlInput) : '';
+    const safeSub = sanitizeHttpUrl(subtitleUrlInput);
     if (!safeVideo) {
       onNotify(
         'Pega una URL directa de vídeo válida (.mp4, .m3u8 o .webm), no el enlace de la sala.',
@@ -1921,7 +2398,12 @@ export function PlayerModal({
     setServerGroup('direct');
     setServerIdx(preset.serverIdx);
     setActiveDirectUrl(safeVideo);
-    setActiveSubtitleUrl(safeSub);
+    if (safeSub) {
+      setLocalSubLabel('');
+      setActiveSubtitleId('custom-url');
+      setActiveSubtitleUrl(safeSub);
+      setSubtitlesUserEnabled(true);
+    }
     setPresetStreams((prev) => ({
       ...prev,
       [preset.serverIdx]: { videoUrl: safeVideo, subtitleUrl: safeSub },
@@ -2169,11 +2651,25 @@ export function PlayerModal({
       {/* Main Content: Video Stage + Optional Watch2Together Side Panel */}
       <div className={`flex-1 grid ${isWatchRoom ? 'grid-cols-1 lg:grid-cols-12' : 'grid-cols-1'}`}>
         <div className={`${isWatchRoom ? 'lg:col-span-9' : ''} flex flex-col`}>
-          {/* Player Stage (Fullscreen target for both HTML5 and Embed iframes) */}
+          {/* #player-shell Stage (Fullscreen target with fixed BY_MONTA watermark, HTML subtitles & custom overlay controls) */}
           <div
+            id="player-shell"
             ref={stageRef}
-            className="relative w-full bg-black h-[46vh] min-h-[270px] sm:h-[58vh] lg:h-[62vh]"
+            onMouseMove={revealControlsTemporarily}
+            onTouchStart={revealControlsTemporarily}
+            className="relative w-full bg-black h-[46vh] min-h-[270px] sm:h-[58vh] lg:h-[62vh] overflow-hidden select-none"
           >
+            <input
+              ref={localSubFileInputRef}
+              type="file"
+              accept=".srt,.vtt,text/vtt,application/x-subrip"
+              className="hidden"
+              onChange={(e) => {
+                void handleLocalSubtitleUpload(e.target.files?.[0]);
+                e.currentTarget.value = '';
+              }}
+            />
+
             {!canPlay ? (
               <div className="relative w-full h-full grid grid-cols-1 md:grid-cols-12 overflow-hidden bg-[#0b0d13]">
                 {/* Left: Blurred Backdrop + Padlock Overlay */}
@@ -2209,7 +2705,7 @@ export function PlayerModal({
                   </div>
                 </div>
 
-                {/* Right: Bold Orange Premium Card (matches screenshot reference) */}
+                {/* Right: Bold Orange Premium Card */}
                 <div className="md:col-span-6 bg-gradient-to-br from-[#f59e0b] via-[#f97316] to-[#ea580c] text-[#0b0b0d] p-6 sm:p-8 flex flex-col justify-center gap-4">
                   <div className="space-y-1.5">
                     <h3 className="text-2xl sm:text-3xl font-extrabold tracking-tight leading-tight">
@@ -2295,10 +2791,17 @@ export function PlayerModal({
             ) : serverGroup === 'direct' && activeDirectUrl ? (
               <>
                 <video
+                  id="native-video"
                   ref={videoRef}
-                  controls
                   playsInline
+                  preload="auto"
                   crossOrigin="anonymous"
+                  muted={videoMuted}
+                  onClick={() => {
+                    revealControlsTemporarily();
+                    handleTogglePlayPause();
+                  }}
+                  onDoubleClick={() => toggleStageFullscreen()}
                   onLoadedMetadata={(e) => {
                     const vid = e.currentTarget;
                     if (vid.duration && Number.isFinite(vid.duration)) {
@@ -2309,17 +2812,22 @@ export function PlayerModal({
                         vid.videoHeight >= 2160 ? '4K UHD' : `${vid.videoHeight}p HD`
                       );
                     }
-                    const liveRoomTarget = roomDoc
-                      ? roomDoc.positionSeconds +
-                        (roomDoc.isPlaying
-                          ? Math.max(
-                              0,
-                              (Date.now() - (roomDoc.playbackUpdatedAtMs || Date.now())) / 1000
-                            )
-                          : 0)
-                      : desiredResumeSecRef.current;
-                    if (!resumeAppliedRef.current) {
+                    const pendingSec = pendingResumeSecondsRef.current;
+                    const liveRoomTarget =
+                      pendingSec !== null && pendingSec > 0
+                        ? pendingSec
+                        : roomDoc
+                          ? roomDoc.positionSeconds +
+                            (roomDoc.isPlaying
+                              ? Math.max(
+                                  0,
+                                  (Date.now() - (roomDoc.playbackUpdatedAtMs || Date.now())) / 1000
+                                )
+                              : 0)
+                          : desiredResumeSecRef.current;
+                    if (!resumeAppliedRef.current || pendingSec !== null) {
                       resumeAppliedRef.current = true;
+                      pendingResumeSecondsRef.current = null;
                       runWithRemoteSyncGuard(() => {
                         if (liveRoomTarget > 0) {
                           vid.currentTime = liveRoomTarget;
@@ -2376,6 +2884,7 @@ export function PlayerModal({
                   }}
                   onPause={(e) => {
                     clearStreamWatchdogs();
+                    setControlsVisible(true);
                     if (isGuardActive()) return;
                     const vid = e.currentTarget;
                     lastHistorySaveRef.current = 0;
@@ -2425,28 +2934,405 @@ export function PlayerModal({
                     rotateToNextMirrorRef.current(activeDirectUrl, 'video');
                   }}
                   className="w-full h-full bg-black object-contain"
+                />
+
+                {/* Marca de agua fija arriba a la izquierda (siempre visible incluso en pantalla completa y con controles ocultos) */}
+                <div className="player-top-badge" aria-hidden="true">
+                  BY_MONTA
+                </div>
+
+                {/* Barra superior contextual (se oculta suavemente durante la reproducción) */}
+                <div
+                  className={`player-top-bar pointer-events-none absolute top-0 inset-x-0 z-10 flex items-center justify-end gap-2 px-4 pt-3 pb-8 bg-gradient-to-b from-black/75 via-black/30 to-transparent transition-opacity duration-200 ${
+                    controlsVisible || !isPlaying ? 'opacity-100' : 'opacity-0'
+                  }`}
                 >
-                  {resolvedTrackSrc && activeHtml5Preset.subtitleEnabled && (
-                    <track
-                      key={`${activeHtml5Preset.id}_${activeSubtitleId}_${resolvedTrackSrc}`}
-                      kind="subtitles"
-                      src={resolvedTrackSrc}
-                      srcLang={activeHtml5Preset.modeKey === 'sub-es' ? 'es' : activeSubtitleLang}
-                      label={
-                        activeHtml5Preset.modeKey === 'sub-es'
-                          ? 'Español'
-                          : activeSubtitleLang === 'ar'
-                            ? 'العربية (Árabe)'
-                            : 'Español (Respaldo)'
-                      }
-                      onError={() => {
-                        const nextSub = availableSubtitles.find((s) => s.id !== activeSubtitleId);
-                        if (nextSub) handleSelectHtml5Subtitle(nextSub);
-                      }}
-                      default
-                    />
-                  )}
-                </video>
+                  <div className="flex items-center gap-2 max-w-[70%] truncate text-xs text-zinc-200 font-semibold drop-shadow">
+                    <span className="truncate">
+                      {titulo}
+                      {tipo === 'tv' ? ` · T${temporada}E${episodio}` : ''}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-black/55 border border-white/15 text-[10px] font-mono-nums text-white shrink-0">
+                      {activeAudioGroup === 'es-cast'
+                        ? 'Castellano'
+                        : activeAudioGroup === 'es-lat'
+                          ? 'Latino'
+                          : 'Original'}{' '}
+                      · {detectedQualityLabel}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Overlay HTML propio de subtítulos sincronizado con video.currentTime */}
+                {subtitlesUserEnabled && activeOverlayCues.length > 0 && (
+                  <div
+                    id="player-sub-overlay"
+                    className={controlsVisible || !isPlaying ? '' : 'controls-hidden'}
+                  >
+                    {activeOverlayCues.map((cue, idx) => (
+                      <div
+                        key={`${idx}-${cue.start}`}
+                        className="player-sub-line"
+                        dir={isRtlSubtitleText(cue.text) ? 'rtl' : 'ltr'}
+                        style={{
+                          fontSize: `${subFontSize}px`,
+                          backgroundColor: `rgba(8, 8, 12, ${subBgOpacity})`,
+                        }}
+                      >
+                        {cue.text}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Audio / Doblaje Switcher Popover dentro de #player-shell */}
+                {audioMenuOpen && (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute bottom-16 right-4 sm:right-24 z-30 w-64 rounded-xl bg-[#10121c]/95 backdrop-blur-xl border border-white/15 p-3 shadow-2xl space-y-2"
+                  >
+                    <p className="text-[11px] font-bold text-zinc-300 uppercase tracking-wider">
+                      Audio y Doblaje
+                    </p>
+                    <div className="space-y-1">
+                      {(
+                        [
+                          { id: 'orig' as AudioDubGroup, label: 'Original (VO)' },
+                          { id: 'es-lat' as AudioDubGroup, label: 'Español Latino' },
+                          { id: 'es-cast' as AudioDubGroup, label: 'Español Castellano' },
+                        ] as const
+                      ).map((opt) => {
+                        const availableCount = (resolvedBundle?.tracks || []).filter(
+                          (t) => t.audio === opt.id
+                        ).length;
+                        const active = activeAudioGroup === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => void switchAudioTrack(opt.id)}
+                            className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-semibold transition-colors ${
+                              active
+                                ? 'bg-[#e50914] text-white'
+                                : 'bg-white/5 hover:bg-white/10 text-zinc-200'
+                            }`}
+                          >
+                            <span>{opt.label}</span>
+                            {availableCount > 0 && (
+                              <span className="text-[10px] opacity-80 font-mono-nums">
+                                {availableCount} {availableCount === 1 ? 'fuente' : 'fuentes'}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {hlsAudioTracks.length > 1 && (
+                      <div className="pt-2 border-t border-white/10 space-y-1">
+                        <p className="text-[10px] font-semibold text-zinc-400">
+                          Pistas internas del stream HLS
+                        </p>
+                        {hlsAudioTracks.map((tr) => (
+                          <button
+                            key={tr.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedAudioTrack(tr.id);
+                              if (hlsRef.current) hlsRef.current.audioTrack = tr.id;
+                              setAudioMenuOpen(false);
+                            }}
+                            className={`w-full text-left px-2.5 py-1.5 rounded-lg text-[11px] font-medium ${
+                              selectedAudioTrack === tr.id
+                                ? 'bg-emerald-500 text-black font-bold'
+                                : 'bg-white/5 hover:bg-white/10 text-zinc-300'
+                            }`}
+                          >
+                            {tr.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Panel de Subtítulos (OpenSubtitles v3 + Auto-traducidos + Desfase ±0.5s + .srt/.vtt local) */}
+                {subSettingsOpen && (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute bottom-16 right-4 z-30 w-80 max-w-[calc(100%-2rem)] max-h-[75%] overflow-y-auto rounded-xl bg-[#10121c]/95 backdrop-blur-xl border border-white/15 p-3.5 shadow-2xl space-y-3"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-white">Subtítulos y Ajustes</span>
+                      <button
+                        type="button"
+                        onClick={handleDisableSubtitles}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors ${
+                          !subtitlesUserEnabled
+                            ? 'bg-[#e50914] text-white'
+                            : 'bg-white/10 hover:bg-white/20 text-zinc-200'
+                        }`}
+                      >
+                        Desactivados
+                      </button>
+                    </div>
+
+                    <div className="space-y-1 max-h-36 overflow-y-auto pr-0.5">
+                      {availableSubtitles.length === 0 && activeSubtitleId !== 'local-file' ? (
+                        <p className="text-[11px] text-zinc-400 py-1">
+                          Sin pistas online detectadas todavía. Puedes subir un archivo .srt o .vtt local.
+                        </p>
+                      ) : (
+                        availableSubtitles.map((sub) => {
+                          const isActive = subtitlesUserEnabled && activeSubtitleId === sub.id;
+                          return (
+                            <button
+                              key={sub.id}
+                              type="button"
+                              onClick={() => handleSelectHtml5Subtitle(sub)}
+                              className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left text-[11px] font-semibold transition-colors ${
+                                isActive
+                                  ? 'bg-white text-black'
+                                  : 'bg-white/5 hover:bg-white/10 text-zinc-200'
+                              }`}
+                            >
+                              <span className="truncate">{sub.label}</span>
+                              <span
+                                className={`text-[9px] px-1.5 py-0.5 rounded shrink-0 ${
+                                  isActive
+                                    ? 'bg-black/15 text-black'
+                                    : sub.lang === 'ar'
+                                      ? 'bg-emerald-500/20 text-emerald-200'
+                                      : 'bg-indigo-500/20 text-indigo-200'
+                                }`}
+                              >
+                                {sub.lang === 'ar' ? 'AR' : 'ES'}
+                              </span>
+                            </button>
+                          );
+                        })
+                      )}
+                      {activeSubtitleId === 'local-file' && localSubLabel && (
+                        <div className="px-2.5 py-1.5 rounded-lg bg-emerald-500/20 border border-emerald-400/35 text-[11px] text-emerald-200 font-semibold truncate">
+                          Archivo local: {localSubLabel}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="pt-2 border-t border-white/10 space-y-2 text-[11px]">
+                      <div className="flex items-center justify-between">
+                        <span className="text-zinc-300">Desfase: {subOffsetSec >= 0 ? `+${subOffsetSec.toFixed(1)}s` : `${subOffsetSec.toFixed(1)}s`}</span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setSubOffsetSec((v) => Math.round((v - 0.5) * 10) / 10)}
+                            className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-white font-mono-nums"
+                          >
+                            -0.5s
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSubOffsetSec(0)}
+                            className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-300"
+                          >
+                            0
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSubOffsetSec((v) => Math.round((v + 0.5) * 10) / 10)}
+                            className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-white font-mono-nums"
+                          >
+                            +0.5s
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-zinc-300 shrink-0">Tamaño ({subFontSize}px)</span>
+                        <input
+                          type="range"
+                          min={14}
+                          max={34}
+                          step={2}
+                          value={subFontSize}
+                          onChange={(e) => setSubFontSize(Number(e.target.value))}
+                          className="w-28 accent-[#e50914]"
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-zinc-300 shrink-0">Fondo ({Math.round(subBgOpacity * 100)}%)</span>
+                        <input
+                          type="range"
+                          min={0}
+                          max={0.95}
+                          step={0.05}
+                          value={subBgOpacity}
+                          onChange={(e) => setSubBgOpacity(Number(e.target.value))}
+                          className="w-28 accent-[#e50914]"
+                        />
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => localSubFileInputRef.current?.click()}
+                        className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-100 font-semibold transition-colors"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>Subir archivo .srt / .vtt</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Controles Overlay Personalizados dentro de #player-shell (funcionan en pantalla completa) */}
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className={`absolute bottom-0 inset-x-0 z-20 px-3 sm:px-4 pt-8 pb-2.5 bg-gradient-to-t from-black/90 via-black/55 to-transparent transition-opacity duration-200 ${
+                    controlsVisible || !isPlaying || subSettingsOpen || audioMenuOpen
+                      ? 'opacity-100'
+                      : 'opacity-0 pointer-events-none'
+                  }`}
+                >
+                  <input
+                    type="range"
+                    aria-label="Progreso de reproducción en reproductor"
+                    min={0}
+                    max={effectiveMaxDur}
+                    value={Math.min(effectiveMaxDur, Math.floor(displayClockSec))}
+                    onChange={(e) => handleSeekAbsolute(Number(e.target.value))}
+                    className="w-full accent-[#e50914] cursor-pointer h-1.5 mb-2"
+                  />
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 sm:gap-2">
+                      <button
+                        type="button"
+                        onClick={handleTogglePlayPause}
+                        aria-label={isPlaying ? 'Pausar' : 'Reproducir'}
+                        className="w-8 h-8 rounded-lg bg-white/15 hover:bg-white/25 text-white flex items-center justify-center transition-colors"
+                      >
+                        {isPlaying ? (
+                          <Pause className="w-4 h-4" />
+                        ) : (
+                          <Play className="w-4 h-4 fill-current" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSeekDelta(-5)}
+                        title="-5s"
+                        className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[11px] font-bold font-mono-nums"
+                      >
+                        -5s
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSeekDelta(5)}
+                        title="+5s"
+                        className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[11px] font-bold font-mono-nums"
+                      >
+                        +5s
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setVideoMuted((m) => {
+                            const next = !m;
+                            if (videoRef.current) videoRef.current.muted = next;
+                            if (!next) setNeedsUnmuteTap(false);
+                            return next;
+                          });
+                        }}
+                        aria-label={videoMuted ? 'Activar sonido' : 'Silenciar'}
+                        className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors"
+                      >
+                        {videoMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                      </button>
+                      <span className="hidden xs:inline sm:inline font-mono-nums text-[11px] text-zinc-200 font-semibold ml-1">
+                        {formatClock(displayClockSec)}
+                        {durationSeconds > 0 ? ` / ${formatClock(durationSeconds)}` : ''}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSubSettingsOpen(false);
+                          setAudioMenuOpen((v) => !v);
+                        }}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors ${
+                          audioMenuOpen
+                            ? 'bg-[#e50914] border-red-400 text-white'
+                            : 'bg-black/60 hover:bg-black/80 border-white/15 text-zinc-100'
+                        }`}
+                      >
+                        <span>
+                          {activeAudioGroup === 'es-cast'
+                            ? 'Castellano'
+                            : activeAudioGroup === 'es-lat'
+                              ? 'Latino'
+                              : 'Audio: Orig'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAudioMenuOpen(false);
+                          setSubSettingsOpen((v) => !v);
+                        }}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors ${
+                          subSettingsOpen || subtitlesUserEnabled
+                            ? 'bg-white text-black border-white'
+                            : 'bg-black/60 hover:bg-black/80 border-white/15 text-zinc-100'
+                        }`}
+                      >
+                        <Captions className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">
+                          {subtitlesUserEnabled
+                            ? activeSubtitleLang === 'ar'
+                              ? 'Sub AR'
+                              : 'Sub ES'
+                            : 'Subtítulos'}
+                        </span>
+                        <Settings className="w-3 h-3 opacity-80" />
+                      </button>
+
+                      {hlsQualities.length > 0 && (
+                        <select
+                          aria-label="Calidad de vídeo en reproductor"
+                          value={selectedHlsLevel}
+                          onChange={(e) => {
+                            const lvl = Number(e.target.value);
+                            setSelectedHlsLevel(lvl);
+                            if (hlsRef.current) hlsRef.current.currentLevel = lvl;
+                          }}
+                          className="hidden sm:inline-block px-2 py-1 rounded-lg bg-black/60 hover:bg-black/80 border border-white/15 text-[11px] text-zinc-100 font-bold focus:outline-none"
+                        >
+                          <option value={-1}>Auto (Máx.)</option>
+                          {hlsQualities.map((q) => (
+                            <option key={q.levelIndex} value={q.levelIndex}>
+                              {q.label}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={toggleStageFullscreen}
+                        aria-label={isFullscreen ? 'Salir de pantalla completa' : 'Pantalla completa'}
+                        className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors"
+                      >
+                        {isFullscreen ? (
+                          <Minimize2 className="w-4 h-4" />
+                        ) : (
+                          <Maximize2 className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                </div>
 
                 {needsUnmuteTap && (
                   <button
@@ -2454,10 +3340,11 @@ export function PlayerModal({
                     onClick={() => {
                       if (videoRef.current) {
                         videoRef.current.muted = false;
+                        setVideoMuted(false);
                         setNeedsUnmuteTap(false);
                       }
                     }}
-                    className="absolute bottom-14 right-4 z-10 inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#e50914] hover:bg-red-600 text-white text-xs font-bold shadow-xl"
+                    className="absolute bottom-20 right-4 z-25 inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#e50914] hover:bg-red-600 text-white text-xs font-bold shadow-xl"
                   >
                     <Volume2 className="w-4 h-4" />
                     <span>Activar sonido (sincronizado)</span>
@@ -2466,6 +3353,9 @@ export function PlayerModal({
               </>
             ) : serverGroup === 'direct' && !activeDirectUrl ? (
               <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center bg-gradient-to-b from-[#12131d] to-black space-y-4">
+                <div className="player-top-badge" aria-hidden="true">
+                  BY_MONTA
+                </div>
                 <div className="w-12 h-12 rounded-2xl bg-[#e50914]/20 border border-[#e50914]/40 flex items-center justify-center">
                   {resolvingWorkerPreset ? (
                     <Loader2 className="w-6 h-6 text-[#e50914] animate-spin" />
@@ -2479,8 +3369,8 @@ export function PlayerModal({
                   </p>
                   <p className="text-xs text-zinc-400">
                     {resolvingWorkerPreset
-                      ? 'Extrayendo automáticamente el stream HTML5 de máxima calidad y subtítulos...'
-                      : 'No se pudo obtener el stream HTML5 directo automáticamente.'}
+                      ? 'Buscando stream HTML5 directo sin anuncios (Original + Español + subtítulos)...'
+                      : 'No se pudo obtener un stream MP4/HLS directo automáticamente.'}
                   </p>
                 </div>
                 {!resolvingWorkerPreset && (
@@ -2489,8 +3379,9 @@ export function PlayerModal({
                       type="button"
                       onClick={() => {
                         autoExtractKeyRef.current = '';
-                        void extractHtml5Preset(serverIdx, {
-                          allowFallback: activeHtml5Preset.modeKey !== 'sub-ar-pro',
+                        void extractUnifiedStreams({
+                          fresh: true,
+                          desiredAudio: activeAudioGroup,
                         });
                       }}
                       className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#e50914] hover:bg-red-600 text-white text-xs font-bold transition-colors"
@@ -2498,22 +3389,22 @@ export function PlayerModal({
                       <RefreshCw className="w-3.5 h-3.5" />
                       <span>Reintentar extracción</span>
                     </button>
-                    {activeHtml5Preset.modeKey !== 'sub-ar-pro' && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          handleSelectEmbedServer(
-                            getDefaultFallbackProviderId(
-                              activeHtml5Preset.modeKey,
-                              Boolean(imdbId)
-                            )
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleSelectEmbedServer(
+                          getDefaultFallbackProviderId(
+                            activeAudioGroup === 'es-cast' || activeAudioGroup === 'es-lat'
+                              ? 'dub-es'
+                              : activeHtml5Preset.modeKey,
+                            Boolean(imdbId)
                           )
-                        }
-                        className="px-4 py-2 rounded-xl bg-white hover:bg-zinc-200 text-black text-xs font-bold transition-colors"
-                      >
-                        Abrir respaldo Embed
-                      </button>
-                    )}
+                        )
+                      }
+                      className="px-4 py-2 rounded-xl bg-white hover:bg-zinc-200 text-black text-xs font-bold transition-colors"
+                    >
+                      Abrir respaldo Embed
+                    </button>
                   </div>
                 )}
               </div>
@@ -2792,15 +3683,24 @@ export function PlayerModal({
                       );
                     })}
                   </div>
-                  {activeHtml5Preset.subtitleEnabled && availableSubtitles.length > 0 && (
+                  {availableSubtitles.length > 0 && (
                     <div className="pt-2 border-t border-white/10 flex flex-wrap items-center gap-1.5">
                       <span className="text-[11px] font-semibold text-zinc-300 mr-1">
-                        {activeSubtitleLang === 'ar'
-                          ? 'Subtítulos Árabes:'
-                          : 'Subtítulos Español (respaldo):'}
+                        Subtítulos HTML:
                       </span>
+                      <button
+                        type="button"
+                        onClick={handleDisableSubtitles}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
+                          !subtitlesUserEnabled
+                            ? 'bg-[#e50914] text-white border-red-400'
+                            : 'bg-[#171923] hover:bg-[#222637] border-white/10 text-zinc-200'
+                        }`}
+                      >
+                        Desactivados
+                      </button>
                       {availableSubtitles.map((sub) => {
-                        const isActiveSub = activeSubtitleId === sub.id;
+                        const isActiveSub = subtitlesUserEnabled && activeSubtitleId === sub.id;
                         return (
                           <button
                             key={sub.id}
@@ -2826,7 +3726,10 @@ export function PlayerModal({
                   <span>{autoFallbackNotice}</span>
                   <button
                     type="button"
-                    onClick={() => handleSelectHtml5Preset(serverGroup === 'direct' ? serverIdx : 0)}
+                    onClick={() => {
+                      autoExtractKeyRef.current = '';
+                      void extractUnifiedStreams({ fresh: true, desiredAudio: activeAudioGroup });
+                    }}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-400/20 hover:bg-amber-400/30 text-amber-100 font-semibold whitespace-nowrap"
                   >
                     <RefreshCw className="w-3 h-3" />
@@ -2855,11 +3758,7 @@ export function PlayerModal({
                     onSubmit={handleLoadDirectVideo}
                     className="grid grid-cols-1 md:grid-cols-12 gap-2 pt-2.5"
                   >
-                    <div
-                      className={`${
-                        activeHtml5Preset.subtitleEnabled ? 'md:col-span-6' : 'md:col-span-9'
-                      } flex items-center gap-1.5`}
-                    >
+                    <div className="md:col-span-6 flex items-center gap-1.5">
                       <input
                         ref={directUrlInputRef}
                         type="url"
@@ -2882,40 +3781,36 @@ export function PlayerModal({
                         <Keyboard className="w-4 h-4" />
                       </button>
                     </div>
-                    {activeHtml5Preset.subtitleEnabled && (
-                      <div className="md:col-span-4 flex items-center gap-1.5">
-                        <input
-                          ref={subtitleUrlInputRef}
-                          type="url"
-                          aria-label="URL subtítulos personalizados"
-                          value={subtitleUrlInput}
-                          onChange={(e) => setSubtitleUrlInput(e.target.value)}
-                          placeholder={
-                            isArabicPresetMode(activeHtml5Preset.modeKey)
-                              ? 'URL subtítulos Árabe (.vtt / .srt) opcional...'
-                              : 'URL subtítulos Español (.vtt / .srt) opcional...'
-                          }
-                          className="flex-1 min-w-0 px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/15 text-xs text-white placeholder-zinc-500 focus:outline-none focus:ring-1 focus:ring-white/30"
-                        />
-                        <button
-                          type="button"
-                          onClick={() =>
-                            subtitleUrlInputRef.current &&
-                            openVirtualKeyboardForElement(subtitleUrlInputRef.current)
-                          }
-                          aria-label="Teclado en pantalla para URL de subtítulos"
-                          title="Teclado en pantalla"
-                          className="w-9 h-9 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-200 flex items-center justify-center shrink-0"
-                        >
-                          <Keyboard className="w-4 h-4" />
-                        </button>
-                      </div>
-                    )}
+                    <div className="md:col-span-4 flex items-center gap-1.5">
+                      <input
+                        ref={subtitleUrlInputRef}
+                        type="url"
+                        aria-label="URL subtítulos personalizados"
+                        value={subtitleUrlInput}
+                        onChange={(e) => setSubtitleUrlInput(e.target.value)}
+                        placeholder={
+                          isArabicPresetMode(activeHtml5Preset.modeKey)
+                            ? 'URL subtítulos Árabe (.vtt / .srt) opcional...'
+                            : 'URL subtítulos Español / Árabe (.vtt / .srt) opcional...'
+                        }
+                        className="flex-1 min-w-0 px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/15 text-xs text-white placeholder-zinc-500 focus:outline-none focus:ring-1 focus:ring-white/30"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          subtitleUrlInputRef.current &&
+                          openVirtualKeyboardForElement(subtitleUrlInputRef.current)
+                        }
+                        aria-label="Teclado en pantalla para URL de subtítulos"
+                        title="Teclado en pantalla"
+                        className="w-9 h-9 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-200 flex items-center justify-center shrink-0"
+                      >
+                        <Keyboard className="w-4 h-4" />
+                      </button>
+                    </div>
                     <button
                       type="submit"
-                      className={`${
-                        activeHtml5Preset.subtitleEnabled ? 'md:col-span-2' : 'md:col-span-3'
-                      } px-4 py-2 rounded-xl bg-white hover:bg-zinc-200 text-xs font-bold text-black whitespace-nowrap transition-colors`}
+                      className="md:col-span-2 px-4 py-2 rounded-xl bg-white hover:bg-zinc-200 text-xs font-bold text-black whitespace-nowrap transition-colors"
                     >
                       Cargar HTML5
                     </button>
@@ -3075,13 +3970,15 @@ export function PlayerModal({
                         onEpisodeUrlChange?.(temporada, epNum);
                         if (serverGroup === 'direct') {
                           setPresetStreams({});
+                          setResolvedBundle(null);
+                          resolvedBundleRef.current = null;
                           setAvailableMirrors([]);
                           setActiveMirrorId('');
                           failedMirrorUrlsRef.current.clear();
                           setActiveDirectUrl('');
                           autoExtractKeyRef.current = '';
-                          void extractHtml5Preset(serverIdx, {
-                            allowFallback: true,
+                          void extractUnifiedStreams({
+                            desiredAudio: activeAudioGroup,
                             seasonOverride: temporada,
                             episodeOverride: epNum,
                           });
