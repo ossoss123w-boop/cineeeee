@@ -250,6 +250,7 @@ export interface MovieResolveResponse {
   }>;
   tracks: ResolvedAudioTrack[];
   subtitles: ResolvedSubtitleTrack[];
+  spanishMirrors?: SpanishMirrorOption[];
   fallbackProviderId: string;
   fallbackEmbedUrl?: string;
 }

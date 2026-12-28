@@ -268,7 +268,7 @@ export async function resolveWorkerSpanishMirrors(params: {
   }
 }
 
-const RESOLVE_SWR_PREFIX = 'bymonta_resolve_swr_v1:';
+const RESOLVE_SWR_PREFIX = 'bymonta_resolve_swr_v2:';
 const RESOLVE_SWR_FRESH_MS = 20 * 60 * 1000;
 const RESOLVE_SWR_MAX_AGE_MS = 60 * 60 * 1000;
 
@@ -359,7 +359,7 @@ export async function resolveMovieBundle(params: {
     if (params.fresh) url.searchParams.set('fresh', '1');
 
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 9000);
+    const timer = window.setTimeout(() => controller.abort(), 12000);
     let res: Response;
     try {
       res = await fetch(url.toString(), { signal: controller.signal });
@@ -403,6 +403,19 @@ export async function resolveMovieBundle(params: {
       }))
       .filter((s) => Boolean(s.url));
 
+    const spanishMirrors: SpanishMirrorOption[] = (
+      Array.isArray(raw.spanishMirrors) ? raw.spanishMirrors : []
+    )
+      .map((m, idx) => ({
+        id: typeof m?.id === 'string' && m.id ? m.id : `es-mirror-${idx}`,
+        label: typeof m?.label === 'string' && m.label ? m.label : `Español ${idx + 1}`,
+        lang: (m?.lang === 'ESP' ? 'ESP' : 'LAT') as 'LAT' | 'ESP',
+        server: typeof m?.server === 'string' && m.server ? m.server : 'Espejo',
+        quality: typeof m?.quality === 'string' && m.quality ? m.quality : 'HD',
+        embedUrl: sanitizeHttpUrl(m?.embedUrl || ''),
+      }))
+      .filter((m) => Boolean(m.embedUrl));
+
     const normalized: MovieResolveResponse = {
       status: tracks.length > 0 ? 'ready' : 'embed_fallback',
       imdbId: typeof raw.imdbId === 'string' ? raw.imdbId : params.imdbId || '',
@@ -411,6 +424,7 @@ export async function resolveMovieBundle(params: {
       audioGroups: Array.isArray(raw.audioGroups) ? raw.audioGroups : [],
       tracks,
       subtitles,
+      spanishMirrors,
       fallbackProviderId:
         typeof raw.fallbackProviderId === 'string' && raw.fallbackProviderId
           ? raw.fallbackProviderId

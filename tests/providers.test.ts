@@ -10,6 +10,7 @@ import {
   normalizeVipCode,
 } from '../src/services/vipService.ts';
 import { sanitizeHttpUrl, sortedPairId, isValidUsername } from '../src/utils/security.ts';
+import { buildMediaSlugUrl, parseMediaSlugQuery, slugifyMediaTitle } from '../src/utils/slug.ts';
 import {
   filterPlayableHlsLevels,
   getActiveSubtitleCues,
@@ -691,6 +692,110 @@ test('OpenSubtitles spam removal, auto-sync offset detection, and client RTL cue
   assert.equal(getActiveSubtitleCues(parsedCues, 6.0, 1.5).length, 0);
   assert.equal(getActiveSubtitleCues(parsedCues, 7.0, 1.5).length, 1);
 });
+
+test('Vimeus Spanish dual-audio promotion, CinemaScope 1080p tiering, and X-XVS-Playback proxy work cleanly', async () => {
+  const dualMaster = [
+    '#EXTM3U',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio0",NAME="Español",LANGUAGE="es",AUTOSELECT=NO,DEFAULT=NO,URI="a_es.m3u8"',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio0",NAME="English",LANGUAGE="en",AUTOSELECT=YES,DEFAULT=YES,URI="a_en.m3u8"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=2514752,RESOLUTION=1920x800,CODECS="avc1.640028,mp4a.40.2",AUDIO="audio0"',
+    'v_1080.m3u8',
+  ].join('\n');
+
+  assert.equal(parseMaxM3u8Height(dualMaster), 1080);
+
+  const esNorm = inspectAndNormalizeAudioManifest(dualMaster, 'es');
+  assert.equal(esNorm.rejectedForeignOnly, false);
+  assert.ok(esNorm.rewrittenManifest.includes('NAME="Español",LANGUAGE="es",AUTOSELECT=YES,DEFAULT=YES'));
+  assert.ok(esNorm.rewrittenManifest.includes('NAME="English",LANGUAGE="en",AUTOSELECT=NO,DEFAULT=NO'));
+
+  const fakeXvs = 'a'.repeat(64);
+  const rewrittenWithXvs = rewriteM3u8Manifest(
+    dualMaster,
+    new URL('https://s9.vimeos.net/hls2/pg/master.m3u8'),
+    'https://cineeeee.ossoss123w.workers.dev',
+    'https://vimeos.net/embed-ymt48z3cajt0.html',
+    'https://vimeos.net',
+    'es',
+    '/api/proxy/media',
+    fakeXvs
+  );
+  assert.ok(rewrittenWithXvs.includes(`&ol=es&xvs=${fakeXvs}`));
+
+  const originalFetch = globalThis.fetch;
+  let capturedXvsHeader = '';
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const hdrs = new Headers(init?.headers);
+    capturedXvsHeader = hdrs.get('X-XVS-Playback') || '';
+    return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1920x800\nv.m3u8', {
+      status: 200,
+      headers: { 'Content-Type': 'application/vnd.apple.mpegurl' },
+    });
+  }) as typeof fetch;
+
+  try {
+    const req = new Request(
+      'https://cineeeee.ossoss123w.workers.dev/api/proxy/media?url=' +
+        encodeURIComponent('https://s9.vimeos.net/hls2/pg/master.m3u8') +
+        '&ref=' +
+        encodeURIComponent('https://vimeos.net/embed-ymt48z3cajt0.html') +
+        '&ol=es&xvs=' +
+        fakeXvs
+    );
+    const res = await handleApiRequest(req);
+    assert.ok(res);
+    assert.equal(res.status, 200);
+    assert.equal(capturedXvsHeader, fakeXvs);
+    const body = await res.text();
+    assert.ok(body.includes(`&xvs=${fakeXvs}`));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('unique ?slug=... and ?slug=...&ep=N URLs build and parse deterministically', () => {
+  assert.equal(slugifyMediaTitle('Spider-Man: Brand New Day!'), 'spider-man-brand-new-day');
+  assert.equal(slugifyMediaTitle('Berserk: Ōgon Jidai-Hen III - Kōrin'), 'berserk-ogon-jidai-hen-iii-korin');
+
+  const movieUrl = buildMediaSlugUrl('movie', 969681, 'Spider-Man: Brand New Day');
+  assert.equal(movieUrl, '/?slug=spider-man-brand-new-day-969681');
+  const parsedMovie = parseMediaSlugQuery(movieUrl.replace('/?', '?'));
+  assert.deepEqual(parsedMovie, {
+    slug: 'spider-man-brand-new-day-969681',
+    queryTitle: 'spider man brand new day',
+    tmdbId: 969681,
+    mediaTypeHint: 'movie',
+    season: 1,
+    episode: 1,
+  });
+
+  const tvEp1Url = buildMediaSlugUrl('tv', 1396, 'Breaking Bad', 1, 1);
+  assert.equal(tvEp1Url, '/?slug=breaking-bad-1396&ep=1');
+  const parsedTv1 = parseMediaSlugQuery('?slug=breaking-bad-1396&ep=1');
+  assert.deepEqual(parsedTv1, {
+    slug: 'breaking-bad-1396',
+    queryTitle: 'breaking bad',
+    tmdbId: 1396,
+    mediaTypeHint: 'tv',
+    season: 1,
+    episode: 1,
+  });
+
+  const tvS2Url = buildMediaSlugUrl('tv', 1396, 'Breaking Bad', 2, 7);
+  assert.equal(tvS2Url, '/?slug=breaking-bad-1396&s=2&ep=7');
+  const parsedTv2 = parseMediaSlugQuery('?slug=breaking-bad-1396&s=2&ep=7');
+  assert.equal(parsedTv2?.season, 2);
+  assert.equal(parsedTv2?.episode, 7);
+  assert.equal(parsedTv2?.mediaTypeHint, 'tv');
+
+  const bareSlug = parseMediaSlugQuery('?slug=berserk-ougon-jidai-hen-iii-kourin&ep=1');
+  assert.equal(bareSlug?.tmdbId, null);
+  assert.equal(bareSlug?.queryTitle, 'berserk ougon jidai hen iii kourin');
+  assert.equal(bareSlug?.mediaTypeHint, 'tv');
+  assert.equal(bareSlug?.episode, 1);
+});
+
+
 
 
 

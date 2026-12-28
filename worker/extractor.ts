@@ -64,6 +64,7 @@ export interface MovieResolveResult {
   }>;
   tracks: ResolvedAudioTrack[];
   subtitles: ResolvedSubtitleTrack[];
+  spanishMirrors?: SpanishMirrorEntry[];
   fallbackProviderId: string;
   fallbackEmbedUrl?: string;
 }
@@ -589,7 +590,8 @@ export function rewriteM3u8Manifest(
   refererUrl?: string,
   originUrl?: string,
   origLang?: string,
-  proxyPath = '/api/proxy'
+  proxyPath = '/api/proxy',
+  xvsCredential?: string
 ): string {
   const hevcFiltered = inspectAndFilterHevcManifest(manifestText).filteredManifest;
   const normalizedManifest = origLang
@@ -599,8 +601,12 @@ export function rewriteM3u8Manifest(
   const refSuffix = refererUrl ? `&ref=${encodeURIComponent(refererUrl)}` : '';
   const origSuffix = originUrl ? `&orig=${encodeURIComponent(originUrl)}` : '';
   const olSuffix = origLang ? `&ol=${encodeURIComponent(origLang)}` : '';
+  const xvsSuffix =
+    xvsCredential && /^[0-9a-f]{64}$/i.test(xvsCredential)
+      ? `&xvs=${encodeURIComponent(xvsCredential)}`
+      : '';
   const buildProxy = (absUrl: string) =>
-    `${proxyEndpointOrigin}${proxyPath}?url=${encodeURIComponent(absUrl)}${refSuffix}${origSuffix}${olSuffix}`;
+    `${proxyEndpointOrigin}${proxyPath}?url=${encodeURIComponent(absUrl)}${refSuffix}${origSuffix}${olSuffix}${xvsSuffix}`;
 
   return normalizedManifest
     .split(/\r?\n/)
@@ -1317,6 +1323,7 @@ interface ExtractedStreamHit {
   streamUrl: string;
   referer: string;
   originHeader?: string;
+  xvsCredential?: string;
   sourceName: string;
   label: string;
   lang: string;
@@ -1331,14 +1338,25 @@ interface ExtractedStreamHit {
 }
 
 export function parseMaxM3u8Height(manifestText: string, streamUrlHint = ''): number {
-  let maxH = 0;
-  const regex = /RESOLUTION=\d+x(\d{3,4})/gi;
+  let maxTier = 0;
+  const regex = /RESOLUTION=(\d{3,4})x(\d{3,4})/gi;
   let match: RegExpExecArray | null;
   while ((match = regex.exec(manifestText)) !== null) {
-    const h = Number(match[1]);
-    if (Number.isFinite(h) && h > maxH) maxH = h;
+    const w = Number(match[1]);
+    const h = Number(match[2]);
+    if (!Number.isFinite(w) || !Number.isFinite(h)) continue;
+    // Normalize CinemaScope 2.39:1 streams (e.g. 1920x800 -> 1080p, 3840x1600 -> 4K)
+    const tier =
+      w >= 3800 || h >= 2160
+        ? 2160
+        : w >= 1900 || h >= 1080
+          ? 1080
+          : w >= 1260 || h >= 720
+            ? 720
+            : h;
+    if (tier > maxTier) maxTier = tier;
   }
-  if (maxH > 0) return maxH;
+  if (maxTier > 0) return maxTier;
 
   // Match explicit resolution tokens on paths/labels only (never random hex/base64 hashes)
   const hintLower = streamUrlHint.toLowerCase();
@@ -1489,6 +1507,7 @@ async function verifyAndInspectStream(
   opts: {
     referer: string;
     originHeader?: string;
+    xvsCredential?: string;
     requestOrigin: string;
     timeoutMs?: number;
     qualityHint?: string;
@@ -1500,6 +1519,7 @@ async function verifyAndInspectStream(
   heightHint: number;
   qualityLabel: string;
   directAccess: boolean;
+  manifestBody?: string;
 } | null> {
   if (!assertSafePublicHttpUrl(streamUrl)) return null;
   if (isContaminatedIndianStreamUrl(streamUrl)) return null;
@@ -1510,6 +1530,9 @@ async function verifyAndInspectStream(
   }
   if (opts.originHeader && assertSafePublicHttpUrl(opts.originHeader)) {
     verifyHeaders.Origin = opts.originHeader;
+  }
+  if (opts.xvsCredential && /^[0-9a-f]{64}$/i.test(opts.xvsCredential)) {
+    verifyHeaders['X-XVS-Playback'] = opts.xvsCredential;
   }
 
   const t0 = Date.now();
@@ -1527,7 +1550,7 @@ async function verifyAndInspectStream(
     if (ctype.includes('text/html')) return null;
     const hHint = opts.qualityHint ? parseMaxM3u8Height(opts.qualityHint, streamUrl) : 1080;
     let directAccess = false;
-    if (opts.requestOrigin && /^https?:\/\//i.test(opts.requestOrigin)) {
+    if (!opts.xvsCredential && opts.requestOrigin && /^https?:\/\//i.test(opts.requestOrigin)) {
       const corsProbe = await fetchWithTimeout(streamUrl, 1600, {
         Origin: opts.requestOrigin,
         Range: 'bytes=0-255',
@@ -1559,13 +1582,16 @@ async function verifyAndInspectStream(
   if (audioCheck.rejectedForeignOnly) return null;
 
   const heightHint = parseMaxM3u8Height(hevcCheck.filteredManifest, `${opts.qualityHint || ''} ${streamUrl}`);
-  const directAccess = await checkDirectCorsAccess(streamUrl, hevcCheck.filteredManifest, opts.requestOrigin);
+  const directAccess = opts.xvsCredential
+    ? false
+    : await checkDirectCorsAccess(streamUrl, hevcCheck.filteredManifest, opts.requestOrigin);
   return {
     ok: true,
     latencyMs,
     heightHint,
     qualityLabel: formatQualityFromHeight(heightHint),
     directAccess,
+    manifestBody: hevcCheck.filteredManifest,
   };
 }
 
@@ -1658,7 +1684,7 @@ async function extractFromVidrockApi(
       ? `${base}/api/tv/${tmdbId}/${season}/${episode}`
       : `${base}/api/movie/${tmdbId}`;
 
-  const res = await fetchWithTimeout(apiUrl, 2400, {
+  const res = await fetchWithTimeout(apiUrl, 3200, {
     Referer: `${base}/`,
     Origin: base,
     Accept: 'application/json',
@@ -1725,7 +1751,7 @@ async function extractFromVidrockApi(
           referer: `${base}/`,
           originHeader: base,
           requestOrigin,
-          timeoutMs: 2200,
+          timeoutMs: 2800,
           origLang: normOrig,
         });
         if (!verified) return;
@@ -1769,7 +1795,7 @@ async function extractFromVidnestApi(
 
   const fetchBackend = async (path: string): Promise<Record<string, unknown> | null> => {
     const target = buildVidnestNonceUrl(`${apiBase}/${path}`);
-    const res = await fetchWithTimeout(target, 2400, {
+    const res = await fetchWithTimeout(target, 3400, {
       Referer: `${siteBase}/`,
       Origin: siteBase,
       Accept: 'application/json',
@@ -1811,7 +1837,7 @@ async function extractFromVidnestApi(
           referer: `${siteBase}/`,
           originHeader: siteBase,
           requestOrigin,
-          timeoutMs: 2200,
+          timeoutMs: 2800,
           qualityHint: typeof flixhqData.quality === 'string' ? flixhqData.quality : '',
         });
         if (!verified) return null;
@@ -2242,6 +2268,241 @@ async function decryptEmbed69Entries(
   }
 }
 
+async function extractFromVimeusHtml5(
+  tipo: 'movie' | 'tv',
+  tmdbId: number,
+  season: number,
+  episode: number,
+  requestOrigin: string,
+  origLang = 'en'
+): Promise<{
+  esHits: ExtractedStreamHit[];
+  origHits: ExtractedStreamHit[];
+  mirrors: SpanishMirrorEntry[];
+}> {
+  const base = decodeHostBytes(HOST_BYTES.vimeus);
+  const pageUrl =
+    tipo === 'tv'
+      ? `${base}serie?tmdb=${tmdbId}&se=${season}&ep=${episode}`
+      : `${base}movie?tmdb=${tmdbId}`;
+  const res = await fetchWithTimeout(pageUrl, 4000, {
+    Accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
+  });
+  if (!res || !res.ok) return { esHits: [], origHits: [], mirrors: [] };
+
+  try {
+    const html = await res.text();
+    const dataMatch = html.match(/<script[^>]*id=["']data["'][^>]*>([\s\S]*?)<\/script>/i);
+    if (!dataMatch) return { esHits: [], origHits: [], mirrors: [] };
+
+    const parsed = JSON.parse(dataMatch[1]) as {
+      embeds?: Array<{
+        lang?: string;
+        quality?: string;
+        server?: string;
+        url?: string;
+      }>;
+    };
+    const list = Array.isArray(parsed.embeds) ? parsed.embeds : [];
+    const spanishOnly = list.filter((e) =>
+      /latino|castellano|espa[ñn]ol|dual/i.test(e.lang || '')
+    );
+    if (spanishOnly.length === 0) return { esHits: [], origHits: [], mirrors: [] };
+
+    const mirrors: SpanishMirrorEntry[] = [];
+    const seen = new Set<string>();
+    spanishOnly.forEach((entry, idx) => {
+      const isCastellano = /castellano|espa[ñn]a/i.test(entry.lang || '');
+      const quality = (entry.quality || 'Full HD').trim();
+      const serverLabel = (entry.server || 'Vimeus').trim();
+      const langCode: 'LAT' | 'ESP' = isCastellano ? 'ESP' : 'LAT';
+      const candidateUrl = entry.url && assertSafePublicHttpUrl(entry.url) ? entry.url : pageUrl;
+      const key = `${langCode}:${candidateUrl}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      mirrors.push({
+        id: `vimeus-${langCode.toLowerCase()}-${idx}`,
+        label: `${isCastellano ? 'Castellano' : 'Latino'} · Vimeus (${serverLabel}${idx > 0 ? ` #${idx + 1}` : ''})`,
+        lang: langCode,
+        server: 'Vimeus',
+        quality,
+        embedUrl: idx === 0 ? pageUrl : candidateUrl,
+      });
+    });
+
+    const esHits: ExtractedStreamHit[] = [];
+    const origHits: ExtractedStreamHit[] = [];
+    const normOrig = normalizeOrigLangCode(origLang) || 'en';
+    const origRe = ORIG_LANG_ALIASES[normOrig];
+
+    await Promise.all(
+      spanishOnly.slice(0, 3).map(async (entry, idx) => {
+        const embedUrl = entry.url ? assertSafePublicHttpUrl(entry.url) : null;
+        if (!embedUrl) return;
+        const isCastellano = /castellano|espa[ñn]a/i.test(entry.lang || '');
+        const audioGroup: 'es-cast' | 'es-lat' = isCastellano ? 'es-cast' : 'es-lat';
+        const langCode = isCastellano ? 'ESP' : 'LAT';
+        const langName = isCastellano ? 'Castellano' : 'Latino';
+        const srvName = (entry.server || 'Vimeus').trim();
+
+        try {
+          const controller1 = new AbortController();
+          const t1 = setTimeout(() => controller1.abort(), 3500);
+          let r1: Response;
+          try {
+            r1 = await fetch(embedUrl.toString(), {
+              method: 'GET',
+              redirect: 'follow',
+              signal: controller1.signal,
+              headers: {
+                'User-Agent': USER_AGENT,
+                Referer: pageUrl,
+                Accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
+              },
+            });
+          } finally {
+            clearTimeout(t1);
+          }
+          if (!r1.ok) return;
+
+          const setCookie = r1.headers.get('set-cookie') || '';
+          const cookiePair = setCookie ? setCookie.split(';')[0].trim() : '';
+          const h1 = await r1.text();
+
+          let playerHtml = h1;
+          // Solve XVS form challenge (<form id="playback" method="post">) used by vimeos.net
+          if (h1.includes('id="playback"') || h1.includes('pg_challenge')) {
+            const params = new URLSearchParams();
+            for (const inp of h1.matchAll(
+              /<input[^>]+name=["']([^"']+)["'][^>]+value=["']([^"']*)["']/gi
+            )) {
+              params.set(inp[1], inp[2]);
+            }
+            if (params.has('file_code')) {
+              const formActionMatch = h1.match(/<form[^>]+action=["']([^"']+)["']/i);
+              const postTarget = formActionMatch?.[1]
+                ? assertSafePublicHttpUrl(new URL(formActionMatch[1], embedUrl).toString()) ||
+                  embedUrl
+                : embedUrl;
+              const controller2 = new AbortController();
+              const t2 = setTimeout(() => controller2.abort(), 3800);
+              try {
+                const r2 = await fetch(postTarget.toString(), {
+                  method: 'POST',
+                  redirect: 'follow',
+                  signal: controller2.signal,
+                  headers: {
+                    'User-Agent': USER_AGENT,
+                    Referer: embedUrl.toString(),
+                    Origin: embedUrl.origin,
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                    ...(cookiePair ? { Cookie: cookiePair } : {}),
+                  },
+                  body: params.toString(),
+                });
+                if (r2.ok) {
+                  playerHtml = await r2.text();
+                }
+              } finally {
+                clearTimeout(t2);
+              }
+            }
+          }
+
+          let streamUrl = '';
+          let xvsCredential = '';
+          const guardMatch = playerHtml.match(/XVSPlaybackGuard\.create\(\s*(\{[\s\S]*?\})\s*\)/);
+          if (guardMatch?.[1]) {
+            try {
+              const grant = JSON.parse(guardMatch[1]) as { url?: string; credential?: string };
+              if (grant.url && assertSafePublicHttpUrl(grant.url)) {
+                streamUrl = grant.url;
+              }
+              if (grant.credential && /^[0-9a-f]{64}$/i.test(grant.credential)) {
+                xvsCredential = grant.credential;
+              }
+            } catch {
+              // Fall back to generic URL extraction
+            }
+          }
+
+          if (!streamUrl) {
+            const mediaFound = extractMediaLinksFromText(playerHtml, embedUrl);
+            streamUrl = mediaFound.streams[0] || '';
+          }
+          if (!streamUrl || !assertSafePublicHttpUrl(streamUrl)) return;
+
+          const verifiedEs = await verifyAndInspectStream(streamUrl, {
+            referer: embedUrl.toString(),
+            originHeader: embedUrl.origin,
+            xvsCredential: xvsCredential || undefined,
+            requestOrigin,
+            timeoutMs: 3200,
+            qualityHint: entry.quality || '',
+            origLang: 'es',
+          });
+          if (!verifiedEs) return;
+
+          esHits.push({
+            streamUrl,
+            referer: embedUrl.toString(),
+            originHeader: embedUrl.origin,
+            xvsCredential: xvsCredential || undefined,
+            sourceName: `HTML5 · ${langName} (Vimeus ${srvName}${idx > 0 ? ` #${idx + 1}` : ''})`,
+            label: `${langName} · Vimeus (${verifiedEs.qualityLabel})`,
+            lang: langCode,
+            audioGroup,
+            cleanRaw: true,
+            kind: /\.mp4(\?|$)/i.test(streamUrl) ? 'mp4' : 'hls',
+            heightHint: verifiedEs.heightHint,
+            qualityLabel: verifiedEs.qualityLabel,
+            latencyMs: verifiedEs.latencyMs,
+            directAccess: verifiedEs.directAccess,
+          });
+
+          // If Vimeus master playlist ALSO carries a genuine Original-language audio track (Dual Audio), expose it as an HD Original mirror
+          const manifestBody = verifiedEs.manifestBody || '';
+          const audioLines = manifestBody
+            .split(/\r?\n/)
+            .filter((l) => l.startsWith('#EXT-X-MEDIA:') && /TYPE=AUDIO\b/i.test(l));
+          const hasMatchingOrigAudio =
+            Boolean(origRe) &&
+            audioLines.some((line) => {
+              const lVal = line.match(/LANGUAGE="([^"]+)"/i)?.[1] || '';
+              const nVal = line.match(/NAME="([^"]+)"/i)?.[1] || '';
+              return origRe.test(`${lVal} ${nVal}`);
+            });
+
+          if (hasMatchingOrigAudio) {
+            origHits.push({
+              streamUrl,
+              referer: embedUrl.toString(),
+              originHeader: embedUrl.origin,
+              xvsCredential: xvsCredential || undefined,
+              sourceName: `HTML5 · Vimeus Dual (${verifiedEs.qualityLabel})`,
+              label: `${verifiedEs.qualityLabel} · Vimeus Dual`,
+              lang: 'ORIG',
+              audioGroup: 'orig',
+              cleanRaw: true,
+              kind: 'hls',
+              heightHint: verifiedEs.heightHint,
+              qualityLabel: verifiedEs.qualityLabel,
+              latencyMs: verifiedEs.latencyMs,
+              directAccess: false,
+            });
+          }
+        } catch {
+          // Ignore single Vimeus embed extraction error
+        }
+      })
+    );
+
+    return { esHits, origHits, mirrors };
+  } catch {
+    return { esHits: [], origHits: [], mirrors: [] };
+  }
+}
+
 async function fetchVimeusSpanishMirrors(
   tipo: 'movie' | 'tv',
   tmdbId: number,
@@ -2533,7 +2794,7 @@ async function handleHtml5Extract(url: URL, env: ExtractorEnv): Promise<Response
   }
 
   const origin = url.origin;
-  const cacheKey = `${origin}:v6:${tipo}:${tmdbId}:${imdbId}:${season}:${episode}:${mode}:${origLang}`;
+  const cacheKey = `${origin}:resolve:v2:${tipo}:${tmdbId}:${imdbId}:${season}:${episode}:${mode}:${origLang}`;
   const cached = MEMORY_CACHE.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return jsonResponse(cached.payload, 200);
@@ -2611,7 +2872,11 @@ async function handleHtml5Extract(url: URL, env: ExtractorEnv): Promise<Response
     }
 
     const langOrder = mode === 'dub-es-alt' ? ['ESP', 'LAT'] : ['LAT', 'ESP'];
-    const embed69Hits = await extractAllFromEmbed69Aes(tipo, imdbId, season, episode, langOrder);
+    const [vimeusDubOut, embed69Hits] = await Promise.all([
+      extractFromVimeusHtml5(tipo, tmdbId, season, episode, origin, origLang),
+      extractAllFromEmbed69Aes(tipo, imdbId, season, episode, langOrder),
+    ]);
+    vimeusDubOut.esHits.forEach(pushUnique);
     embed69Hits.forEach(pushUnique);
 
     if (mode === 'dub-es-alt' && collected.length > 1) {
@@ -2708,15 +2973,17 @@ async function handleHtml5Extract(url: URL, env: ExtractorEnv): Promise<Response
   }
 
   const toProxiedStreamUrl = (hit: ExtractedStreamHit): string => {
-    // Bypass proxy overhead when edge CDN natively allows CORS for segments & playlist
-    if (hit.directAccess) {
+    // Bypass proxy overhead only when edge CDN natively allows CORS and doesn't need X-XVS-Playback
+    if (hit.directAccess && !hit.xvsCredential) {
       return hit.streamUrl;
     }
     const refPart = `&ref=${encodeURIComponent(hit.referer)}`;
     const origPart = hit.originHeader ? `&orig=${encodeURIComponent(hit.originHeader)}` : '';
-    const olPart = !isDubMode(mode) && origLang ? `&ol=${encodeURIComponent(origLang)}` : '';
-    const proxied = `${origin}/api/proxy/media?url=${encodeURIComponent(hit.streamUrl)}${refPart}${origPart}${olPart}`;
-    return proxied.length <= 3200 ? proxied : hit.streamUrl;
+    const olLang = isDubMode(mode) ? 'es' : origLang;
+    const olPart = olLang ? `&ol=${encodeURIComponent(olLang)}` : '';
+    const xvsPart = hit.xvsCredential ? `&xvs=${encodeURIComponent(hit.xvsCredential)}` : '';
+    const proxied = `${origin}/api/proxy/media?url=${encodeURIComponent(hit.streamUrl)}${refPart}${origPart}${olPart}${xvsPart}`;
+    return proxied.length <= 3400 ? proxied : hit.streamUrl;
   };
 
   const primaryHit = resolvedStreams[0] || null;
@@ -2802,7 +3069,7 @@ async function handleMovieResolve(url: URL, env: ExtractorEnv): Promise<Response
   }
 
   const origin = url.origin;
-  const cacheKey = `${origin}:resolve:v1:${tipo}:${tmdbId}:${imdbIdParam}:${season}:${episode}:${origLang}`;
+  const cacheKey = `${origin}:resolve:v2:${tipo}:${tmdbId}:${imdbIdParam}:${season}:${episode}:${origLang}`;
   if (!forceFresh) {
     const cached = RESOLVE_CACHE.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
@@ -2810,16 +3077,40 @@ async function handleMovieResolve(url: URL, env: ExtractorEnv): Promise<Response
     }
   }
 
-  // Run Original (cleanRaw), Spanish Dubbed (LAT & ESP), and OpenSubtitles discovery in parallel
-  const [vidrockHits, vidnestHits, vidprimeOut, embed69DubHits, initialSubtitles] = await Promise.all([
+  // Run Original (cleanRaw), Vimeus HTML5 (Latino + Dual 1080p), Embed69 (LAT & ESP), PelisPlus, and OpenSubtitles in parallel
+  const [
+    vidrockHits,
+    vidnestHits,
+    vidprimeOut,
+    vimeusOut,
+    initialEmbed69Entries,
+    initialEmbed69DubHits,
+    pelisplusMirrors,
+    initialSubtitles,
+  ] = await Promise.all([
     extractFromVidrockApi(tipo, tmdbId, season, episode, origin, 'ORIG', origLang),
     extractFromVidnestApi(tipo, tmdbId, season, episode, false, origin, 'ORIG'),
     extractFromVidprimeApi(tipo, tmdbId, season, episode, false, origin, origLang),
+    extractFromVimeusHtml5(tipo, tmdbId, season, episode, origin, origLang),
+    decryptEmbed69Entries(tipo, imdbIdParam, season, episode, ['LAT', 'ESP']),
     extractAllFromEmbed69Aes(tipo, imdbIdParam, season, episode, ['LAT', 'ESP']),
+    fetchPelisplusSpanishMirrors(tipo, titleHint, imdbIdParam),
     resolveUnifiedSubtitlesBundle(origin, tmdbId, imdbIdParam, titleHint, season, episode, tipo, env, []),
   ]);
 
   const effectiveImdbId = imdbIdParam || vidprimeOut.discoveredImdbId || '';
+
+  // If IMDb ID was newly discovered by VidPrime, immediately resolve Embed69 LAT/ESP mirrors & direct streams
+  let embed69Entries = initialEmbed69Entries;
+  let embed69DubHits = initialEmbed69DubHits;
+  if (!imdbIdParam && effectiveImdbId) {
+    const [lateEntries, lateDubHits] = await Promise.all([
+      decryptEmbed69Entries(tipo, effectiveImdbId, season, episode, ['LAT', 'ESP']),
+      extractAllFromEmbed69Aes(tipo, effectiveImdbId, season, episode, ['LAT', 'ESP']),
+    ]);
+    embed69Entries = lateEntries;
+    embed69DubHits = lateDubHits;
+  }
 
   // Harvest upstream subtitle tracks if initial search missed IMDb ID
   const upstreamSubCandidates: Array<{ url: string; sourceName: string }> = [];
@@ -2857,11 +3148,12 @@ async function handleMovieResolve(url: URL, env: ExtractorEnv): Promise<Response
     ...vidrockHits,
     ...vidnestHits,
     ...vidprimeOut.hits,
+    ...vimeusOut.origHits,
   ]);
   const hasCleanRawOrig = origPool.some((h) => h.cleanRaw);
   const filteredOrig = (hasCleanRawOrig ? origPool.filter((h) => h.cleanRaw) : origPool).slice(0, 8);
 
-  // Fast pre-probe Top-4 LAT/ESP extracted candidates using Range / #EXTM3U / anti-HEVC check
+  // Fast pre-probe Top-4 LAT/ESP extracted candidates from Embed69 using origLang='es' (never reject Spanish audio!)
   const latCandidates = embed69DubHits.filter((h) => h.lang === 'LAT').slice(0, 4);
   const castCandidates = embed69DubHits.filter((h) => h.lang === 'ESP').slice(0, 4);
 
@@ -2872,8 +3164,10 @@ async function handleMovieResolve(url: URL, env: ExtractorEnv): Promise<Response
     const verified = await verifyAndInspectStream(hit.streamUrl, {
       referer: hit.referer,
       originHeader: hit.originHeader,
+      xvsCredential: hit.xvsCredential,
       requestOrigin: origin,
-      timeoutMs: 2200,
+      timeoutMs: 2400,
+      origLang: 'es',
     });
     if (!verified) return null;
     return {
@@ -2887,20 +3181,29 @@ async function handleMovieResolve(url: URL, env: ExtractorEnv): Promise<Response
     };
   };
 
-  const [latProbed, castProbed] = await Promise.all([
+  const [latEmbedProbed, castEmbedProbed] = await Promise.all([
     Promise.all(latCandidates.map((h) => probeDubCandidate(h, 'es-lat'))),
     Promise.all(castCandidates.map((h) => probeDubCandidate(h, 'es-cast'))),
   ]);
 
-  const latValid = rankExtractedStreams(latProbed.filter((x): x is ExtractedStreamHit => Boolean(x)));
-  const castValid = rankExtractedStreams(castProbed.filter((x): x is ExtractedStreamHit => Boolean(x)));
+  const latValid = rankExtractedStreams([
+    ...vimeusOut.esHits.filter((h) => h.audioGroup === 'es-lat'),
+    ...latEmbedProbed.filter((x): x is ExtractedStreamHit => Boolean(x)),
+  ]);
+  const castValid = rankExtractedStreams([
+    ...vimeusOut.esHits.filter((h) => h.audioGroup === 'es-cast'),
+    ...castEmbedProbed.filter((x): x is ExtractedStreamHit => Boolean(x)),
+  ]);
 
   const toTrack = (hit: ExtractedStreamHit, audio: AudioDubGroup, idx: number): ResolvedAudioTrack => {
     const refPart = `&ref=${encodeURIComponent(hit.referer)}`;
     const origPart = hit.originHeader ? `&orig=${encodeURIComponent(hit.originHeader)}` : '';
-    const olPart = audio === 'orig' && origLang ? `&ol=${encodeURIComponent(origLang)}` : '';
-    const proxied = `${origin}/api/proxy/media?url=${encodeURIComponent(hit.streamUrl)}${refPart}${origPart}${olPart}`;
-    const finalUrl = hit.directAccess || proxied.length > 3200 ? hit.streamUrl : proxied;
+    const targetOl = audio === 'orig' ? origLang : 'es';
+    const olPart = targetOl ? `&ol=${encodeURIComponent(targetOl)}` : '';
+    const xvsPart = hit.xvsCredential ? `&xvs=${encodeURIComponent(hit.xvsCredential)}` : '';
+    const proxied = `${origin}/api/proxy/media?url=${encodeURIComponent(hit.streamUrl)}${refPart}${origPart}${olPart}${xvsPart}`;
+    const shouldBypassProxy = hit.directAccess && !hit.xvsCredential;
+    const finalUrl = shouldBypassProxy || proxied.length > 3400 ? hit.streamUrl : proxied;
     return {
       id: `${audio}-${idx}`,
       audio,
@@ -2910,7 +3213,7 @@ async function handleMovieResolve(url: URL, env: ExtractorEnv): Promise<Response
       kind: hit.kind || (/\.mp4(\?|$)/i.test(hit.streamUrl) ? 'mp4' : 'hls'),
       streamUrl: finalUrl,
       cleanRaw: Boolean(hit.cleanRaw),
-      directAccess: hit.directAccess,
+      directAccess: shouldBypassProxy,
       latencyMs: hit.latencyMs,
     };
   };
@@ -2921,7 +3224,7 @@ async function handleMovieResolve(url: URL, env: ExtractorEnv): Promise<Response
     ...castValid.map((h, i) => toTrack(h, 'es-cast', i)),
   ];
 
-  // Deduplicate tracks by streamUrl
+  // Deduplicate tracks per audioGroup + stream key (allowing Dual-Audio stream in both orig and es-lat with distinct &ol=)
   const seenUrls = new Set<string>();
   const uniqueTracks = tracks.filter((t) => {
     const key = `${t.audio}:${normalizeStreamDedupKey(t.streamUrl)}`;
@@ -2929,6 +3232,34 @@ async function handleMovieResolve(url: URL, env: ExtractorEnv): Promise<Response
     seenUrls.add(key);
     return true;
   });
+
+  // Collect verified Spanish dub mirrors (LAT + ESP) so client can always play Spanish even if Castellano isn't a raw HLS stream
+  const spanishMirrors: SpanishMirrorEntry[] = [];
+  const seenMirrorUrls = new Set<string>();
+  const pushMirror = (entry: SpanishMirrorEntry) => {
+    if (!assertSafePublicHttpUrl(entry.embedUrl) || seenMirrorUrls.has(entry.embedUrl)) return;
+    seenMirrorUrls.add(entry.embedUrl);
+    spanishMirrors.push(entry);
+  };
+  vimeusOut.mirrors.forEach(pushMirror);
+  const mirrorCounters = new Map<string, number>();
+  for (const e of embed69Entries) {
+    const langCode: 'LAT' | 'ESP' = e.lang === 'ESP' ? 'ESP' : 'LAT';
+    const langLabel = langCode === 'ESP' ? 'Castellano' : 'Latino';
+    const hostLabel = formatServerLabel(e.serverName);
+    const counterKey = `${langCode}:${hostLabel}`;
+    const n = (mirrorCounters.get(counterKey) || 0) + 1;
+    mirrorCounters.set(counterKey, n);
+    pushMirror({
+      id: `${langCode.toLowerCase()}-${hostLabel.toLowerCase()}-${n}`,
+      label: `${langLabel} · ${hostLabel}${n > 1 ? ` #${n}` : ''}`,
+      lang: langCode,
+      server: hostLabel,
+      quality: hostLabel === 'VidHide' || hostLabel === 'FileMoon' ? 'Full HD' : 'HD',
+      embedUrl: e.url,
+    });
+  }
+  pelisplusMirrors.forEach(pushMirror);
 
   const audioGroups: MovieResolveResult['audioGroups'] = [];
   const origCount = uniqueTracks.filter((t) => t.audio === 'orig').length;
@@ -2947,6 +3278,7 @@ async function handleMovieResolve(url: URL, env: ExtractorEnv): Promise<Response
     audioGroups,
     tracks: uniqueTracks,
     subtitles,
+    spanishMirrors: spanishMirrors.slice(0, 20),
     fallbackProviderId,
   };
 
@@ -3203,6 +3535,8 @@ async function handleMediaProxy(request: Request, url: URL): Promise<Response> {
   const origRaw = url.searchParams.get('orig') || '';
   const safeOrig = assertSafePublicHttpUrl(origRaw);
   const origLangParam = normalizeOrigLangCode(url.searchParams.get('ol') || '');
+  const xvsRaw = (url.searchParams.get('xvs') || '').trim();
+  const safeXvs = /^[0-9a-f]{64}$/i.test(xvsRaw) ? xvsRaw : '';
 
   const buildReqHeaders = (includeOrigin: boolean): Headers => {
     const h = new Headers({
@@ -3216,6 +3550,9 @@ async function handleMediaProxy(request: Request, url: URL): Promise<Response> {
       }
     } else if (safeOrig && includeOrigin) {
       h.set('Origin', safeOrig.origin);
+    }
+    if (safeXvs) {
+      h.set('X-XVS-Playback', safeXvs);
     }
     const rangeHeader = request.headers.get('Range');
     if (rangeHeader && /^bytes=(\d+-\d*|\d*-\d+)$/i.test(rangeHeader.trim())) {
@@ -3298,7 +3635,8 @@ async function handleMediaProxy(request: Request, url: URL): Promise<Response> {
       safeRef ? safeRef.toString() : undefined,
       safeOrig ? safeOrig.origin : undefined,
       origLangParam || undefined,
-      proxyPath
+      proxyPath,
+      safeXvs || undefined
     );
     return new Response(rewritten, {
       status: 200,
@@ -3358,7 +3696,8 @@ async function handleMediaProxy(request: Request, url: URL): Promise<Response> {
         safeRef ? safeRef.toString() : undefined,
         safeOrig ? safeOrig.origin : undefined,
         origLangParam || undefined,
-        proxyPath
+        proxyPath,
+        safeXvs || undefined
       );
       return new Response(rewritten, {
         status: 200,

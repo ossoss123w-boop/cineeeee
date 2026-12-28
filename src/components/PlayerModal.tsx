@@ -4,12 +4,16 @@ import Hls from 'hls.js';
 import Peer, { type DataConnection, type MediaConnection } from 'peerjs';
 import {
   ArrowLeft,
+  Bookmark,
   Captions,
   Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Crown,
   Film,
+  Heart,
   Keyboard,
   Link2,
   Loader2,
@@ -20,6 +24,7 @@ import {
   Minimize2,
   Pause,
   Play,
+  Plus,
   RefreshCw,
   RotateCcw,
   RotateCw,
@@ -52,7 +57,15 @@ import {
   resolveWorkerHtml5Source,
   resolveWorkerSpanishMirrors,
 } from '../config/providers';
-import { resolveImdbId, tmdbFetch } from '../config/tmdb';
+import {
+  getDisplayTypeLabel,
+  getPosterUrl,
+  getRating,
+  getTitle,
+  getYear,
+  resolveImdbId,
+  tmdbFetch,
+} from '../config/tmdb';
 import {
   MAX_WATCH_ROOM_PARTICIPANTS,
   leaveWatchParticipant,
@@ -68,6 +81,7 @@ import type {
   EpisodeSummary,
   Html5MirrorOption,
   Html5SubtitleOption,
+  MediaItem,
   MediaType,
   MovieResolveResponse,
   PlayerTarget,
@@ -79,6 +93,7 @@ import type {
   WatchRoomParticipant,
 } from '../types/app';
 import { formatClock, sanitizeHttpUrl, translateFirebaseError } from '../utils/security';
+import { buildMediaSlugUrl } from '../utils/slug';
 import {
   filterPlayableHlsLevels,
   getActiveSubtitleCues,
@@ -87,6 +102,24 @@ import {
   type SubtitleCue,
 } from '../utils/subtitles';
 import { AvatarImage } from './DefaultAvatar';
+
+function formatVideoQualityFromDims(width: number, height: number): string {
+  if (width >= 3800 || height >= 2160) return '4K UHD';
+  if (width >= 1900 || height >= 1080) return '1080p HD';
+  if (width >= 1260 || height >= 720) return '720p HD';
+  if (height > 0) return `${height}p HD`;
+  return 'Máx. calidad';
+}
+
+interface SidebarMediaDetail extends MediaItem {
+  genres?: { id: number; name: string }[];
+  runtime?: number;
+  episode_run_time?: number[];
+  number_of_seasons?: number;
+  seasons?: { season_number: number; name: string; episode_count: number }[];
+  recommendations?: { results?: MediaItem[] };
+  similar?: { results?: MediaItem[] };
+}
 
 interface PlayerModalProps {
   target: PlayerTarget | null;
@@ -99,6 +132,11 @@ interface PlayerModalProps {
   apiKey: string;
   language: string;
   defaultProvider: string;
+  isFavorite?: boolean;
+  isInMyList?: boolean;
+  onToggleFavorite?: (item: MediaItem, mediaType: MediaType) => void;
+  onToggleMyList?: (item: MediaItem, mediaType: MediaType) => void;
+  onSelectRelatedMedia?: (item: MediaItem, mediaType: MediaType) => void;
   onClose: () => void;
   onEpisodeUrlChange?: (season: number, episode: number) => void;
   onSaveHistory: (entry: {
@@ -219,6 +257,11 @@ export function PlayerModal({
   apiKey,
   language,
   defaultProvider,
+  isFavorite = false,
+  isInMyList = false,
+  onToggleFavorite,
+  onToggleMyList,
+  onSelectRelatedMedia,
   onClose,
   onEpisodeUrlChange,
   onSaveHistory,
@@ -279,6 +322,8 @@ export function PlayerModal({
     target?.itemMeta?.original_language || ''
   );
   const [activeAudioGroup, setActiveAudioGroup] = useState<AudioDubGroup>('orig');
+  const activeAudioGroupRef = useRef<AudioDubGroup>('orig');
+  activeAudioGroupRef.current = activeAudioGroup;
   const [resolvedBundle, setResolvedBundle] = useState<MovieResolveResponse | null>(null);
   const resolvedBundleRef = useRef<MovieResolveResponse | null>(null);
   const [availableMirrors, setAvailableMirrors] = useState<Html5MirrorOption[]>([]);
@@ -296,8 +341,12 @@ export function PlayerModal({
   const [subSettingsOpen, setSubSettingsOpen] = useState<boolean>(false);
   const [audioMenuOpen, setAudioMenuOpen] = useState<boolean>(false);
   const [videoMuted, setVideoMuted] = useState<boolean>(false);
+  const [playbackRate, setPlaybackRate] = useState<number>(1);
+  const [sidebarDetail, setSidebarDetail] = useState<SidebarMediaDetail | null>(
+    (target?.itemMeta as SidebarMediaDetail) || null
+  );
+  const [jumpEpisodeInput, setJumpEpisodeInput] = useState<string>('');
   const [spanishMirrors, setSpanishMirrors] = useState<SpanishMirrorOption[]>([]);
-  const [spanishLangFilter, setSpanishLangFilter] = useState<'ALL' | 'LAT' | 'ESP'>('ALL');
   const [loadingSpanishMirrors, setLoadingSpanishMirrors] = useState<boolean>(false);
   const [activeSpanishMirrorUrl, setActiveSpanishMirrorUrl] = useState<string>('');
   const [activeSpanishMirrorLabel, setActiveSpanishMirrorLabel] = useState<string>('');
@@ -508,10 +557,11 @@ export function PlayerModal({
     resumeAppliedRef.current = false;
   }, [target, isWatchRoom, defaultProvider]);
 
-  // Resolve IMDb ID + original_language for Embed69 & strict original-audio extraction
+  // Resolve IMDb ID + full sidebar metadata (genres, runtime, seasons, related)
   useEffect(() => {
     if (!isOpen || !tmdbId) return;
     let active = true;
+    setSidebarDetail((target?.itemMeta as SidebarMediaDetail) || null);
     if (!imdbId) {
       setImdbLoading(true);
       resolveImdbId(tipo, tmdbId, apiKey, language)
@@ -522,11 +572,22 @@ export function PlayerModal({
           if (active) setImdbLoading(false);
         });
     }
-    if (!originalLanguage && apiKey) {
-      tmdbFetch<{ original_language?: string }>(`/${tipo}/${tmdbId}`, {}, apiKey, language)
+    if (apiKey) {
+      tmdbFetch<SidebarMediaDetail>(
+        `/${tipo}/${tmdbId}`,
+        { append_to_response: 'external_ids,recommendations,similar' },
+        apiKey,
+        language
+      )
         .then((detail) => {
-          if (active && detail?.original_language) {
+          if (!active || !detail) return;
+          setSidebarDetail(detail);
+          if (detail.original_language) {
             setOriginalLanguage(detail.original_language);
+          }
+          const resolvedExternalImdb = detail.external_ids?.imdb_id || detail.imdb_id || '';
+          if (resolvedExternalImdb && !imdbId) {
+            setImdbId(resolvedExternalImdb);
           }
         })
         .catch(() => {});
@@ -534,7 +595,7 @@ export function PlayerModal({
     return () => {
       active = false;
     };
-  }, [isOpen, tmdbId, tipo, imdbId, originalLanguage, apiKey, language]);
+  }, [isOpen, tmdbId, tipo, imdbId, apiKey, language, target?.itemMeta]);
 
   // Fetch season episodes if joining a TV room without cached episode pills
   useEffect(() => {
@@ -648,10 +709,27 @@ export function PlayerModal({
     };
   }, [isOpen, tmdbId, tipo, temporada, episodio, imdbId, titulo, canPlay]);
 
-  const filteredSpanishMirrors = useMemo(() => {
-    if (spanishLangFilter === 'ALL') return spanishMirrors;
-    return spanishMirrors.filter((m) => m.lang === spanishLangFilter);
-  }, [spanishMirrors, spanishLangFilter]);
+  useEffect(() => {
+    if (videoRef.current) {
+      videoRef.current.playbackRate = playbackRate;
+    }
+  }, [playbackRate, activeDirectUrl]);
+
+  const relatedItems = useMemo(() => {
+    const rec = sidebarDetail?.recommendations?.results || [];
+    const sim = sidebarDetail?.similar?.results || [];
+    const pool = [...rec, ...sim];
+    const seen = new Set<number>();
+    const list: MediaItem[] = [];
+    for (const item of pool) {
+      if (!item?.id || item.id === tmdbId || seen.has(item.id)) continue;
+      if (!item.poster_path && !item.backdrop_path) continue;
+      seen.add(item.id);
+      list.push(item);
+      if (list.length >= 5) break;
+    }
+    return list;
+  }, [sidebarDetail, tmdbId]);
 
   // Fetch & parse active VTT/SRT subtitle cues in memory for custom HTML #player-sub-overlay
   useEffect(() => {
@@ -783,8 +861,15 @@ export function PlayerModal({
       }));
       setHlsAudioTracks(mapped);
 
-      if (isDubPreset(activeHtml5Preset.modeKey)) {
-        const esTrack = mapped.find((t) => /\b(es|spa|lat|esp|spanish|castellano)\b/i.test(`${t.lang} ${t.label}`));
+      const isSpanishSelection =
+        activeAudioGroupRef.current === 'es-lat' ||
+        activeAudioGroupRef.current === 'es-cast' ||
+        isDubPreset(activeHtml5Preset.modeKey);
+
+      if (isSpanishSelection) {
+        const esTrack = mapped.find((t) =>
+          /\b(es|spa|lat|esp|spanish|espa[ñn]ol|castellano)\b/i.test(`${t.lang} ${t.label}`)
+        );
         if (esTrack && hlsInstance.audioTrack !== esTrack.id) {
           hlsInstance.audioTrack = esTrack.id;
           setSelectedAudioTrack(esTrack.id);
@@ -854,11 +939,12 @@ export function PlayerModal({
 
           const topEntry = targetList[0];
           const bestIdx = topEntry ? topEntry.index : 0;
+          const maxWidth = topEntry?.level?.width || 0;
           const maxHeight = topEntry ? topEntry.height : 0;
-          const uniqueHeights = new Map<number, number>();
-          targetList.forEach(({ index, height }) => {
+          const uniqueHeights = new Map<number, { index: number; width: number }>();
+          targetList.forEach(({ index, height, level }) => {
             if (height > 0 && !uniqueHeights.has(height)) {
-              uniqueHeights.set(height, index);
+              uniqueHeights.set(height, { index, width: level.width || 0 });
             }
           });
 
@@ -866,16 +952,20 @@ export function PlayerModal({
           hls.currentLevel = bestIdx;
           hls.nextLevel = bestIdx;
           setSelectedHlsLevel(bestIdx);
-          if (maxHeight >= 2160) setDetectedQualityLabel('4K UHD');
-          else if (maxHeight > 0) setDetectedQualityLabel(`${maxHeight}p HD`);
+          if (maxHeight > 0 || maxWidth > 0) {
+            setDetectedQualityLabel(formatVideoQualityFromDims(maxWidth, maxHeight));
+          }
 
           const opts: Html5QualityOption[] = Array.from(uniqueHeights.entries())
             .sort((a, b) => b[0] - a[0])
-            .map(([height, levelIndex]) => ({
-              levelIndex,
-              height,
-              label: height >= 2160 ? `4K (${height}p)` : `${height}p HD`,
-            }));
+            .map(([height, info]) => {
+              const badge = formatVideoQualityFromDims(info.width, height);
+              return {
+                levelIndex: info.index,
+                height,
+                label: badge.replace(' HD', '').replace(' UHD', ' (2160p)'),
+              };
+            });
           setHlsQualities(opts);
         }
 
@@ -896,8 +986,8 @@ export function PlayerModal({
 
       hls.on(Hls.Events.LEVEL_SWITCHED, (_evt, data) => {
         const lvl = hls.levels[data.level];
-        if (lvl?.height) {
-          setDetectedQualityLabel(lvl.height >= 2160 ? '4K UHD' : `${lvl.height}p HD`);
+        if (lvl?.height || lvl?.width) {
+          setDetectedQualityLabel(formatVideoQualityFromDims(lvl.width || 0, lvl.height || 0));
         }
       });
 
@@ -1572,6 +1662,16 @@ export function PlayerModal({
       resolvedBundleRef.current = bundle;
       setResolvedBundle(bundle);
       if (bundle.imdbId && !imdbId) setImdbId(bundle.imdbId);
+      if (Array.isArray(bundle.spanishMirrors) && bundle.spanishMirrors.length > 0) {
+        setSpanishMirrors((prev) => {
+          const seen = new Set(bundle.spanishMirrors!.map((m) => m.embedUrl));
+          const merged = [...bundle.spanishMirrors!];
+          prev.forEach((m) => {
+            if (!seen.has(m.embedUrl)) merged.push(m);
+          });
+          return merged.slice(0, 20);
+        });
+      }
 
       const mappedSubs: Html5SubtitleOption[] = (bundle.subtitles || []).map((s) => ({
         id: s.id,
@@ -1583,13 +1683,100 @@ export function PlayerModal({
       }));
       setAvailableSubtitles(mappedSubs);
 
+      const allSpanishMirrors =
+        Array.isArray(bundle.spanishMirrors) && bundle.spanishMirrors.length > 0
+          ? bundle.spanishMirrors
+          : spanishMirrors;
+
       let effectiveGroup: AudioDubGroup = desiredGroup;
       let matchingTracks = bundle.tracks.filter((t) => t.audio === effectiveGroup);
-      if (matchingTracks.length === 0 && effectiveGroup !== 'orig') {
-        matchingTracks = bundle.tracks.filter((t) => t.audio === 'orig');
-        if (matchingTracks.length > 0) effectiveGroup = 'orig';
+      let dialectNotice = '';
+
+      // NEVER bounce Spanish (es-lat / es-cast) back to English Original!
+      if (matchingTracks.length === 0 && (desiredGroup === 'es-lat' || desiredGroup === 'es-cast')) {
+        const targetLangCode: 'LAT' | 'ESP' = desiredGroup === 'es-cast' ? 'ESP' : 'LAT';
+        const exactMirror = allSpanishMirrors.find((m) => m.lang === targetLangCode);
+        if (exactMirror) {
+          const cleanMirrorUrl = sanitizeHttpUrl(exactMirror.embedUrl);
+          if (cleanMirrorUrl) {
+            setActiveAudioGroup(desiredGroup);
+            setSubtitlesUserEnabled(false);
+            setActiveDirectUrl('');
+            setDirectUrlInput('');
+            setAvailableMirrors([]);
+            setActiveMirrorId('');
+            setServerGroup('dub');
+            setServerIdx(0);
+            setActiveSpanishMirrorUrl(cleanMirrorUrl);
+            setActiveSpanishMirrorLabel(exactMirror.label);
+            const msg = `Sin stream HTML5 directo en ${desiredGroup === 'es-cast' ? 'Español Castellano' : 'Español Latino'} para este título; cargando servidor doblado (${exactMirror.label}).`;
+            setAutoFallbackNotice(msg);
+            onNotify(msg, 'success');
+            if (opts?.syncToRoom !== false) {
+              void broadcastRoomUpdate({
+                isPlaying: true,
+                positionSeconds: displayClockSecRef.current,
+                durationSeconds,
+                serverGroup: 'dub',
+                serverIdx: 0,
+                serverLabel: exactMirror.label,
+                serverUrl: cleanMirrorUrl,
+                subtitleUrl: '',
+                season: temporada,
+                episode: episodio,
+              });
+            }
+            return true;
+          }
+        }
+
+        // If Castellano requested and no ESP source exists anywhere, fall back to Español Latino HTML5 or LAT mirror (still Spanish, never English)
+        if (desiredGroup === 'es-cast') {
+          const latTracks = bundle.tracks.filter((t) => t.audio === 'es-lat');
+          if (latTracks.length > 0) {
+            effectiveGroup = 'es-lat';
+            matchingTracks = latTracks;
+            dialectNotice =
+              'No hay doblaje Castellano disponible para este título; reproduciendo en Español Latino (HTML5).';
+          } else {
+            const anyLatMirror = allSpanishMirrors[0];
+            const cleanLatUrl = anyLatMirror ? sanitizeHttpUrl(anyLatMirror.embedUrl) : '';
+            if (anyLatMirror && cleanLatUrl) {
+              setActiveAudioGroup('es-lat');
+              setSubtitlesUserEnabled(false);
+              setActiveDirectUrl('');
+              setDirectUrlInput('');
+              setAvailableMirrors([]);
+              setActiveMirrorId('');
+              setServerGroup('dub');
+              setServerIdx(0);
+              setActiveSpanishMirrorUrl(cleanLatUrl);
+              setActiveSpanishMirrorLabel(anyLatMirror.label);
+              const msg = `No hay Castellano disponible; cargando ${anyLatMirror.label}.`;
+              setAutoFallbackNotice(msg);
+              onNotify(msg, 'success');
+              return true;
+            }
+          }
+        }
+
+        if (matchingTracks.length === 0) {
+          setActiveAudioGroup(desiredGroup);
+          setSubtitlesUserEnabled(false);
+          setAvailableMirrors([]);
+          setActiveMirrorId('');
+          setActiveDirectUrl('');
+          setDirectUrlInput('');
+          setServerGroup('direct');
+          setServerIdx(desiredGroup === 'es-cast' ? 3 : 2);
+          setAutoFallbackNotice(
+            `No se encontró doblaje directo en ${desiredGroup === 'es-cast' ? 'Castellano' : 'Español Latino'} para este título. Puedes probar "Abrir respaldo Embed".`
+          );
+          return false;
+        }
       }
-      if (matchingTracks.length === 0 && bundle.tracks.length > 0) {
+
+      if (matchingTracks.length === 0 && bundle.tracks.length > 0 && desiredGroup === 'orig') {
         effectiveGroup = bundle.tracks[0].audio;
         matchingTracks = bundle.tracks.filter((t) => t.audio === effectiveGroup);
       }
@@ -1672,7 +1859,10 @@ export function PlayerModal({
       setActiveMirrorId(primary.id);
       setActiveDirectUrl(primary.videoUrl);
       setDirectUrlInput(primary.videoUrl);
-      setAutoFallbackNotice('');
+      setAutoFallbackNotice(dialectNotice);
+      if (dialectNotice) {
+        onNotify(dialectNotice, 'default');
+      }
       setPresetStreams((prev) => ({
         ...prev,
         [preset.serverIdx]: {
@@ -1711,12 +1901,14 @@ export function PlayerModal({
     },
     [
       imdbId,
+      spanishMirrors,
       subtitlesUserEnabled,
       activeSubtitleId,
       displayClockSec,
       durationSeconds,
       temporada,
       episodio,
+      onNotify,
     ]
   );
 
@@ -2006,24 +2198,39 @@ export function PlayerModal({
       desiredResumeSecRef.current = curSec;
       failedMirrorUrlsRef.current.clear();
 
-      const bundle = resolvedBundleRef.current;
-      if (bundle && bundle.tracks.some((t) => t.audio === audioGroup)) {
-        applyBundleAudioSelection(bundle, audioGroup, {
-          preserveClock: true,
-          syncToRoom: true,
-        });
-        return;
-      }
-
       if (audioGroup === 'es-lat' || audioGroup === 'es-cast') {
         setSubtitlesUserEnabled(false);
       }
+
+      const bundle = resolvedBundleRef.current;
+      if (bundle) {
+        const hasExactHtml5 = bundle.tracks.some((t) => t.audio === audioGroup);
+        const targetMirrorLang: 'LAT' | 'ESP' = audioGroup === 'es-cast' ? 'ESP' : 'LAT';
+        const knownMirrors =
+          Array.isArray(bundle.spanishMirrors) && bundle.spanishMirrors.length > 0
+            ? bundle.spanishMirrors
+            : spanishMirrors;
+        const hasAnySpanishOption =
+          hasExactHtml5 ||
+          knownMirrors.some((m) => m.lang === targetMirrorLang) ||
+          (audioGroup === 'es-cast' &&
+            (bundle.tracks.some((t) => t.audio === 'es-lat') || knownMirrors.length > 0));
+
+        if (hasExactHtml5 || hasAnySpanishOption) {
+          applyBundleAudioSelection(bundle, audioGroup, {
+            preserveClock: true,
+            syncToRoom: true,
+          });
+          return;
+        }
+      }
+
       await extractUnifiedStreams({
         desiredAudio: audioGroup,
         fresh: Boolean(bundle && bundle.tracks.length > 0),
       });
     },
-    [canPlay, onOpenPremium, applyBundleAudioSelection, extractUnifiedStreams]
+    [canPlay, onOpenPremium, spanishMirrors, applyBundleAudioSelection, extractUnifiedStreams]
   );
 
   // Keep refs synchronized for HLS / <video> error rotation without re-mounting HLS
@@ -2155,82 +2362,63 @@ export function PlayerModal({
   ]);
 
   // Select one of the 6 HTML5 servers (Sub ES / Sub AR / 3x Dub ES / Árabe Pro)
-  const handleSelectHtml5Preset = async (presetIdx: number) => {
-    if (!canPlay) {
-      onOpenPremium();
-      return;
-    }
-    const preset = getHtml5PresetByIdx(presetIdx);
-    const nextAudioGroup: AudioDubGroup =
-      preset.modeKey === 'dub-es-alt'
-        ? 'es-cast'
-        : isDubPreset(preset.modeKey)
-          ? 'es-lat'
-          : 'orig';
+  const handleSwitchEpisode = async (nextEpNum: number, seasonOverride?: number) => {
+    const targetSeason = seasonOverride ?? temporada;
+    const epCount = episodes.length || 999;
+    const clampedEp = seasonOverride
+      ? Math.max(1, nextEpNum)
+      : Math.max(1, Math.min(epCount, nextEpNum));
 
-    setActiveAudioGroup(nextAudioGroup);
-    setSubtitlesUserEnabled(preset.subtitleEnabled);
-    setServerGroup('direct');
-    setServerIdx(preset.serverIdx);
-    setAutoFallbackNotice('');
-    setEmbedSubLangOverride(isArabicPresetMode(preset.modeKey) ? 'ar' : '');
-    failedMirrorUrlsRef.current.clear();
-    resumeAppliedRef.current = false;
-
-    const cached = presetStreams[preset.serverIdx];
-    const cleanCached = sanitizeDirectStreamUrl(cached?.videoUrl || '');
-    if (cleanCached) {
-      const nextSub = cached.subtitleUrl || '';
-      const cachedMirrors = cached.mirrors || [];
-      const cachedSubs = cached.subtitleMirrors || [];
-      setAvailableMirrors(cachedMirrors);
-      setAvailableSubtitles(cachedSubs);
-      if (activeSubtitleId !== 'local-file') {
-        setActiveSubtitleId(cachedSubs[0]?.id || '');
-        setActiveSubtitleLang(cached.subtitleLang || (isArabicPresetMode(preset.modeKey) ? 'ar' : 'es'));
-        setActiveSubtitleUrl(nextSub);
-        setSubtitleUrlInput(nextSub);
-      }
-      const matched = cachedMirrors.find(
-        (m) => sanitizeDirectStreamUrl(m.videoUrl) === cleanCached
-      );
-      setActiveMirrorId(matched?.id || cachedMirrors[0]?.id || '');
-      setActiveDirectUrl(cleanCached);
-      setDirectUrlInput(cleanCached);
-      broadcastRoomUpdate({
-        isPlaying,
-        positionSeconds: displayClockSec,
-        durationSeconds,
-        serverGroup: 'direct',
-        serverIdx: preset.serverIdx,
-        serverLabel: preset.nombre,
-        serverUrl: cleanCached,
-        subtitleUrl: preset.subtitleEnabled ? nextSub : '',
-      });
-      return;
-    }
-
-    const bundle = resolvedBundleRef.current;
-    if (bundle && bundle.tracks.some((t) => t.audio === nextAudioGroup)) {
-      applyBundleAudioSelection(bundle, nextAudioGroup, {
-        preserveClock: Boolean(activeDirectUrl),
-        enableSubsOverride: preset.subtitleEnabled,
-        preferredPresetIdx: preset.serverIdx,
-      });
-      return;
-    }
-
-    setAvailableMirrors([]);
-    setActiveMirrorId('');
-    setAvailableSubtitles([]);
-    if (activeSubtitleId !== 'local-file') {
-      setActiveSubtitleId('');
-    }
+    setEpisodio(clampedEp);
+    setJumpEpisodeInput('');
+    setSpanishMirrors([]);
     setActiveSpanishMirrorUrl('');
     setActiveSpanishMirrorLabel('');
-    setActiveDirectUrl('');
-    autoExtractKeyRef.current = `${tmdbId}_${tipo}_${temporada}_${episodio}_${preset.serverIdx}_${imdbId}_${roomId || 'solo'}`;
-    await extractHtml5Preset(preset.serverIdx, { allowFallback: false });
+    onEpisodeUrlChange?.(targetSeason, clampedEp);
+    if (serverGroup === 'direct') {
+      setPresetStreams({});
+      setResolvedBundle(null);
+      resolvedBundleRef.current = null;
+      setAvailableMirrors([]);
+      setActiveMirrorId('');
+      failedMirrorUrlsRef.current.clear();
+      setActiveDirectUrl('');
+      autoExtractKeyRef.current = '';
+      void extractUnifiedStreams({
+        desiredAudio: activeAudioGroup,
+        seasonOverride: targetSeason,
+        episodeOverride: clampedEp,
+      });
+    } else {
+      broadcastRoomUpdate({
+        isPlaying,
+        positionSeconds: 0,
+        durationSeconds: 0,
+        season: targetSeason,
+        episode: clampedEp,
+      });
+    }
+  };
+
+  const handleSwitchSeason = async (nextSeason: number) => {
+    setTemporada(nextSeason);
+    setEpisodio(1);
+    setJumpEpisodeInput('');
+    if (tmdbId && apiKey) {
+      tmdbFetch<{ episodes?: EpisodeSummary[] }>(
+        `/tv/${tmdbId}/season/${nextSeason}`,
+        {},
+        apiKey,
+        language
+      )
+        .then((data) => {
+          if (Array.isArray(data.episodes)) {
+            setEpisodes(data.episodes);
+          }
+        })
+        .catch(() => {});
+    }
+    await handleSwitchEpisode(1, nextSeason);
   };
 
   const handleDisableSubtitles = () => {
@@ -2455,11 +2643,11 @@ export function PlayerModal({
 
   const handleCopyMediaLink = async () => {
     if (!tmdbId) return;
-    const path = tipo === 'tv' ? `/tv/${tmdbId}/${temporada}/${episodio}` : `/movie/${tmdbId}`;
+    const path = buildMediaSlugUrl(tipo, tmdbId, titulo, temporada, episodio);
     const link = `${window.location.origin}${path}`;
     try {
       await navigator.clipboard.writeText(link);
-      onNotify('Enlace exacto copiado. Quien lo abra verá este título en español.', 'success');
+      onNotify('Enlace único copiado. Quien lo abra irá directo a este título.', 'success');
     } catch {
       onNotify(`Enlace: ${path}`, 'default');
     }
@@ -2544,6 +2732,49 @@ export function PlayerModal({
   const subProviders = PROVEEDORES.filter((p) => p.category === 'sub');
   const effectiveMaxDur =
     durationSeconds > 0 ? durationSeconds : Math.max(3600, displayClockSec + 60);
+  const currentEpisodeObj =
+    tipo === 'tv'
+      ? episodes.find((ep) => ep.episode_number === episodio) || null
+      : null;
+  const sidebarItem: MediaItem = (sidebarDetail as MediaItem) ||
+    target?.itemMeta || {
+      id: tmdbId,
+      media_type: tipo,
+      title: titulo,
+      poster_path: roomDoc?.posterPath || '',
+    };
+  const posterUrl = getPosterUrl(sidebarItem);
+  const displayTitle = getTitle(sidebarItem) || titulo;
+  const originalTitleText =
+    sidebarDetail?.original_title || sidebarDetail?.original_name || '';
+  const releaseYear = getYear(sidebarItem);
+  const runtimeMinutes =
+    sidebarDetail?.runtime ||
+    (Array.isArray(sidebarDetail?.episode_run_time)
+      ? sidebarDetail.episode_run_time[0]
+      : undefined) ||
+    currentEpisodeObj?.runtime ||
+    0;
+  const genresText = (sidebarDetail?.genres || [])
+    .map((g) => g.name)
+    .slice(0, 5)
+    .join(' · ');
+  const availableSeasons = (sidebarDetail?.seasons || [])
+    .filter((s) => s.season_number >= 1)
+    .sort((a, b) => a.season_number - b.season_number);
+  const audioStatusLabel =
+    activeAudioGroup === 'es-cast'
+      ? 'Español Castellano'
+      : activeAudioGroup === 'es-lat'
+        ? 'Español Latino'
+        : 'Original';
+  const subtitleStatusLabel =
+    subtitlesUserEnabled && activeSubtitleId
+      ? activeSubtitleLang === 'ar'
+        ? 'Árabe'
+        : 'Español'
+      : 'Desactivados';
+  const remainingSec = durationSeconds > 0 ? Math.max(0, durationSeconds - displayClockSec) : 0;
 
   return (
     <div
@@ -2648,16 +2879,20 @@ export function PlayerModal({
         </div>
       </div>
 
-      {/* Main Content: Video Stage + Optional Watch2Together Side Panel */}
-      <div className={`flex-1 grid ${isWatchRoom ? 'grid-cols-1 lg:grid-cols-12' : 'grid-cols-1'}`}>
-        <div className={`${isWatchRoom ? 'lg:col-span-9' : ''} flex flex-col`}>
-          {/* #player-shell Stage (Fullscreen target with fixed BY_MONTA watermark, HTML subtitles & custom overlay controls) */}
+      {/* Main Content: Clean Anime-Style Two-Column Watch Layout */}
+      <div
+        ref={serversSectionRef}
+        className="w-full max-w-[1440px] mx-auto px-3 sm:px-6 py-4 sm:py-5 grid grid-cols-1 lg:grid-cols-12 gap-5 items-start"
+      >
+        {/* Left Column: Video Stage + Episode/Movie Action Bar + Episodes Grid */}
+        <div className="lg:col-span-8 xl:col-span-9 flex flex-col gap-4">
+          {/* Framed #player-shell Stage */}
           <div
             id="player-shell"
             ref={stageRef}
             onMouseMove={revealControlsTemporarily}
             onTouchStart={revealControlsTemporarily}
-            className="relative w-full bg-black h-[46vh] min-h-[270px] sm:h-[58vh] lg:h-[62vh] overflow-hidden select-none"
+            className="relative w-full rounded-2xl border border-white/10 bg-black aspect-video min-h-[240px] max-h-[72vh] overflow-hidden select-none shadow-2xl"
           >
             <input
               ref={localSubFileInputRef}
@@ -2804,12 +3039,13 @@ export function PlayerModal({
                   onDoubleClick={() => toggleStageFullscreen()}
                   onLoadedMetadata={(e) => {
                     const vid = e.currentTarget;
+                    vid.playbackRate = playbackRate;
                     if (vid.duration && Number.isFinite(vid.duration)) {
                       setDurationSeconds(vid.duration);
                     }
                     if (vid.videoHeight > 0 && hlsQualities.length === 0) {
                       setDetectedQualityLabel(
-                        vid.videoHeight >= 2160 ? '4K UHD' : `${vid.videoHeight}p HD`
+                        formatVideoQualityFromDims(vid.videoWidth || 0, vid.videoHeight)
                       );
                     }
                     const pendingSec = pendingResumeSecondsRef.current;
@@ -2936,12 +3172,12 @@ export function PlayerModal({
                   className="w-full h-full bg-black object-contain"
                 />
 
-                {/* Marca de agua fija arriba a la izquierda (siempre visible incluso en pantalla completa y con controles ocultos) */}
+                {/* Marca de agua fija arriba a la izquierda (siempre visible incluso en pantalla completa) */}
                 <div className="player-top-badge" aria-hidden="true">
                   BY_MONTA
                 </div>
 
-                {/* Barra superior contextual (se oculta suavemente durante la reproducción) */}
+                {/* Barra superior contextual */}
                 <div
                   className={`player-top-bar pointer-events-none absolute top-0 inset-x-0 z-10 flex items-center justify-end gap-2 px-4 pt-3 pb-8 bg-gradient-to-b from-black/75 via-black/30 to-transparent transition-opacity duration-200 ${
                     controlsVisible || !isPlaying ? 'opacity-100' : 'opacity-0'
@@ -2949,8 +3185,8 @@ export function PlayerModal({
                 >
                   <div className="flex items-center gap-2 max-w-[70%] truncate text-xs text-zinc-200 font-semibold drop-shadow">
                     <span className="truncate">
-                      {titulo}
-                      {tipo === 'tv' ? ` · T${temporada}E${episodio}` : ''}
+                      {displayTitle}
+                      {tipo === 'tv' ? ` · T${temporada} E${episodio}` : ''}
                     </span>
                     <span className="px-2 py-0.5 rounded bg-black/55 border border-white/15 text-[10px] font-mono-nums text-white shrink-0">
                       {activeAudioGroup === 'es-cast'
@@ -2985,51 +3221,107 @@ export function PlayerModal({
                   </div>
                 )}
 
-                {/* Audio / Doblaje Switcher Popover dentro de #player-shell */}
+                {/* Audio, Espejos y Respaldo Popover dentro de #player-shell */}
                 {audioMenuOpen && (
                   <div
                     onClick={(e) => e.stopPropagation()}
-                    className="absolute bottom-16 right-4 sm:right-24 z-30 w-64 rounded-xl bg-[#10121c]/95 backdrop-blur-xl border border-white/15 p-3 shadow-2xl space-y-2"
+                    className="absolute bottom-16 right-4 sm:right-24 z-30 w-80 max-w-[calc(100%-2rem)] max-h-[75%] overflow-y-auto rounded-xl bg-[#10121c]/95 backdrop-blur-xl border border-white/15 p-3.5 shadow-2xl space-y-3"
                   >
-                    <p className="text-[11px] font-bold text-zinc-300 uppercase tracking-wider">
-                      Audio y Doblaje
-                    </p>
-                    <div className="space-y-1">
-                      {(
-                        [
-                          { id: 'orig' as AudioDubGroup, label: 'Original (VO)' },
-                          { id: 'es-lat' as AudioDubGroup, label: 'Español Latino' },
-                          { id: 'es-cast' as AudioDubGroup, label: 'Español Castellano' },
-                        ] as const
-                      ).map((opt) => {
-                        const availableCount = (resolvedBundle?.tracks || []).filter(
-                          (t) => t.audio === opt.id
-                        ).length;
-                        const active = activeAudioGroup === opt.id;
-                        return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            onClick={() => void switchAudioTrack(opt.id)}
-                            className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-semibold transition-colors ${
-                              active
-                                ? 'bg-[#e50914] text-white'
-                                : 'bg-white/5 hover:bg-white/10 text-zinc-200'
-                            }`}
-                          >
-                            <span>{opt.label}</span>
-                            {availableCount > 0 && (
-                              <span className="text-[10px] opacity-80 font-mono-nums">
-                                {availableCount} {availableCount === 1 ? 'fuente' : 'fuentes'}
-                              </span>
-                            )}
-                          </button>
-                        );
-                      })}
+                    <div className="space-y-1.5">
+                      <p className="text-[11px] font-bold text-zinc-300 uppercase tracking-wider">
+                        Audio y Doblaje
+                      </p>
+                      <div className="space-y-1">
+                        {(
+                          [
+                            { id: 'orig' as AudioDubGroup, label: 'Original (VO)' },
+                            { id: 'es-lat' as AudioDubGroup, label: 'Español Latino' },
+                            { id: 'es-cast' as AudioDubGroup, label: 'Español Castellano' },
+                          ] as const
+                        ).map((opt) => {
+                          const html5Count = (resolvedBundle?.tracks || []).filter(
+                            (t) => t.audio === opt.id
+                          ).length;
+                          const knownMirrors =
+                            resolvedBundle?.spanishMirrors && resolvedBundle.spanishMirrors.length > 0
+                              ? resolvedBundle.spanishMirrors
+                              : spanishMirrors;
+                          const embedCount =
+                            opt.id === 'es-lat'
+                              ? knownMirrors.filter((m) => m.lang === 'LAT').length
+                              : opt.id === 'es-cast'
+                                ? knownMirrors.filter((m) => m.lang === 'ESP').length
+                                : 0;
+                          const latFallbackCount =
+                            opt.id === 'es-cast'
+                              ? (resolvedBundle?.tracks || []).filter((t) => t.audio === 'es-lat').length +
+                                knownMirrors.filter((m) => m.lang === 'LAT').length
+                              : 0;
+                          const active = activeAudioGroup === opt.id;
+                          const badgeText =
+                            html5Count > 0
+                              ? `${html5Count} HTML5`
+                              : embedCount > 0
+                                ? `${embedCount} doblado`
+                                : latFallbackCount > 0
+                                  ? 'vía Latino'
+                                  : '';
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => void switchAudioTrack(opt.id)}
+                              className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-semibold transition-colors ${
+                                active
+                                  ? 'bg-[#e50914] text-white'
+                                  : 'bg-white/5 hover:bg-white/10 text-zinc-200'
+                              }`}
+                            >
+                              <span>{opt.label}</span>
+                              {badgeText && (
+                                <span className="text-[10px] opacity-80 font-mono-nums">
+                                  {badgeText}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
+
+                    {availableMirrors.length > 1 && (
+                      <div className="pt-2 border-t border-white/10 space-y-1.5">
+                        <p className="text-[10px] font-semibold text-zinc-400 uppercase tracking-wider">
+                          Fuentes HTML5 ({availableMirrors.length})
+                        </p>
+                        <div className="flex flex-wrap gap-1">
+                          {availableMirrors.map((mirror) => {
+                            const active = activeMirrorId === mirror.id;
+                            return (
+                              <button
+                                key={mirror.id}
+                                type="button"
+                                onClick={() => {
+                                  handleSelectHtml5Mirror(mirror);
+                                  setAudioMenuOpen(false);
+                                }}
+                                className={`px-2 py-1 rounded-md text-[11px] font-semibold border transition-colors ${
+                                  active
+                                    ? 'bg-emerald-500 border-emerald-300 text-black'
+                                    : 'bg-white/5 hover:bg-white/10 border-white/10 text-zinc-200'
+                                }`}
+                              >
+                                {mirror.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
                     {hlsAudioTracks.length > 1 && (
                       <div className="pt-2 border-t border-white/10 space-y-1">
-                        <p className="text-[10px] font-semibold text-zinc-400">
+                        <p className="text-[10px] font-semibold text-zinc-400 uppercase tracking-wider">
                           Pistas internas del stream HLS
                         </p>
                         {hlsAudioTracks.map((tr) => (
@@ -3050,6 +3342,55 @@ export function PlayerModal({
                             {tr.label}
                           </button>
                         ))}
+                      </div>
+                    )}
+
+                    {(spanishMirrors.length > 0 || dubProviders.length > 0 || subProviders.length > 0) && (
+                      <div className="pt-2 border-t border-white/10 space-y-1.5">
+                        <p className="text-[10px] font-semibold text-zinc-400 uppercase tracking-wider">
+                          Respaldo Embed (si un HTML5 no carga)
+                        </p>
+                        <div className="flex flex-wrap gap-1">
+                          {spanishMirrors.slice(0, 6).map((mirror) => (
+                            <button
+                              key={mirror.id}
+                              type="button"
+                              onClick={() => {
+                                handleSelectSpanishMirror(mirror);
+                                setAudioMenuOpen(false);
+                              }}
+                              className="px-2 py-1 rounded-md bg-white/5 hover:bg-emerald-500/20 border border-white/10 text-[10px] font-semibold text-zinc-200"
+                            >
+                              {mirror.label}
+                            </button>
+                          ))}
+                          {dubProviders.slice(0, 2).map((prov) => (
+                            <button
+                              key={prov.id}
+                              type="button"
+                              onClick={() => {
+                                handleSelectEmbedServer(prov.id);
+                                setAudioMenuOpen(false);
+                              }}
+                              className="px-2 py-1 rounded-md bg-white/5 hover:bg-white/15 border border-white/10 text-[10px] font-semibold text-zinc-300"
+                            >
+                              {prov.nombre}
+                            </button>
+                          ))}
+                          {subProviders.slice(0, 2).map((prov) => (
+                            <button
+                              key={prov.id}
+                              type="button"
+                              onClick={() => {
+                                handleSelectEmbedServer(prov.id);
+                                setAudioMenuOpen(false);
+                              }}
+                              className="px-2 py-1 rounded-md bg-white/5 hover:bg-white/15 border border-white/10 text-[10px] font-semibold text-zinc-300"
+                            >
+                              {prov.nombre}
+                            </button>
+                          ))}
+                        </div>
                       </div>
                     )}
                   </div>
@@ -3120,7 +3461,9 @@ export function PlayerModal({
 
                     <div className="pt-2 border-t border-white/10 space-y-2 text-[11px]">
                       <div className="flex items-center justify-between">
-                        <span className="text-zinc-300">Desfase: {subOffsetSec >= 0 ? `+${subOffsetSec.toFixed(1)}s` : `${subOffsetSec.toFixed(1)}s`}</span>
+                        <span className="text-zinc-300">
+                          Desfase: {subOffsetSec >= 0 ? `+${subOffsetSec.toFixed(1)}s` : `${subOffsetSec.toFixed(1)}s`}
+                        </span>
                         <div className="flex items-center gap-1">
                           <button
                             type="button"
@@ -3180,6 +3523,49 @@ export function PlayerModal({
                         <Upload className="w-3.5 h-3.5" />
                         <span>Subir archivo .srt / .vtt</span>
                       </button>
+
+                      <div className="pt-1 border-t border-white/10">
+                        <button
+                          type="button"
+                          onClick={() => setShowManualDirectForm((v) => !v)}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-400 hover:text-zinc-200"
+                        >
+                          <ChevronDown
+                            className={`w-3.5 h-3.5 transition-transform ${
+                              showManualDirectForm ? 'rotate-180' : ''
+                            }`}
+                          />
+                          <span>Enlace directo (.mp4/.m3u8/.srt)</span>
+                        </button>
+                        {showManualDirectForm && (
+                          <form onSubmit={handleLoadDirectVideo} className="mt-2 space-y-1.5">
+                            <input
+                              ref={directUrlInputRef}
+                              type="url"
+                              aria-label="URL del vídeo HTML5"
+                              value={directUrlInput}
+                              onChange={(e) => setDirectUrlInput(e.target.value)}
+                              placeholder="URL del vídeo (.mp4, .m3u8)..."
+                              className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-900 border border-white/15 text-[11px] text-white placeholder-zinc-500 focus:outline-none"
+                            />
+                            <input
+                              ref={subtitleUrlInputRef}
+                              type="url"
+                              aria-label="URL subtítulos personalizados"
+                              value={subtitleUrlInput}
+                              onChange={(e) => setSubtitleUrlInput(e.target.value)}
+                              placeholder="URL subtítulos (.vtt / .srt) opcional..."
+                              className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-900 border border-white/15 text-[11px] text-white placeholder-zinc-500 focus:outline-none"
+                            />
+                            <button
+                              type="submit"
+                              className="w-full py-1.5 rounded-lg bg-white hover:bg-zinc-200 text-[11px] font-bold text-black transition-colors"
+                            >
+                              Cargar HTML5
+                            </button>
+                          </form>
+                        )}
+                      </div>
                     </div>
                   </div>
                 )}
@@ -3187,7 +3573,7 @@ export function PlayerModal({
                 {/* Controles Overlay Personalizados dentro de #player-shell (funcionan en pantalla completa) */}
                 <div
                   onClick={(e) => e.stopPropagation()}
-                  className={`absolute bottom-0 inset-x-0 z-20 px-3 sm:px-4 pt-8 pb-2.5 bg-gradient-to-t from-black/90 via-black/55 to-transparent transition-opacity duration-200 ${
+                  className={`absolute bottom-0 inset-x-0 z-20 px-3 sm:px-4 pt-8 pb-2.5 bg-gradient-to-t from-black/95 via-black/60 to-transparent transition-opacity duration-200 ${
                     controlsVisible || !isPlaying || subSettingsOpen || audioMenuOpen
                       ? 'opacity-100'
                       : 'opacity-0 pointer-events-none'
@@ -3218,19 +3604,23 @@ export function PlayerModal({
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleSeekDelta(-5)}
-                        title="-5s"
-                        className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[11px] font-bold font-mono-nums"
+                        onClick={() => handleSeekDelta(-10)}
+                        aria-label="Retroceder 10 segundos"
+                        title="-10s"
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[11px] font-bold font-mono-nums"
                       >
-                        -5s
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">10s</span>
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleSeekDelta(5)}
-                        title="+5s"
-                        className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[11px] font-bold font-mono-nums"
+                        onClick={() => handleSeekDelta(10)}
+                        aria-label="Adelantar 10 segundos"
+                        title="+10s"
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[11px] font-bold font-mono-nums"
                       >
-                        +5s
+                        <RotateCw className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">10s</span>
                       </button>
                       <button
                         type="button"
@@ -3247,9 +3637,9 @@ export function PlayerModal({
                       >
                         {videoMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
                       </button>
-                      <span className="hidden xs:inline sm:inline font-mono-nums text-[11px] text-zinc-200 font-semibold ml-1">
+                      <span className="font-mono-nums text-[11px] sm:text-xs text-zinc-200 font-semibold ml-1 whitespace-nowrap">
                         {formatClock(displayClockSec)}
-                        {durationSeconds > 0 ? ` / ${formatClock(durationSeconds)}` : ''}
+                        {durationSeconds > 0 ? ` / -${formatClock(remainingSec)}` : ''}
                       </span>
                     </div>
 
@@ -3260,7 +3650,7 @@ export function PlayerModal({
                           setSubSettingsOpen(false);
                           setAudioMenuOpen((v) => !v);
                         }}
-                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors ${
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors whitespace-nowrap ${
                           audioMenuOpen
                             ? 'bg-[#e50914] border-red-400 text-white'
                             : 'bg-black/60 hover:bg-black/80 border-white/15 text-zinc-100'
@@ -3271,7 +3661,7 @@ export function PlayerModal({
                             ? 'Castellano'
                             : activeAudioGroup === 'es-lat'
                               ? 'Latino'
-                              : 'Audio: Orig'}
+                              : 'Original'}
                         </span>
                       </button>
 
@@ -3281,9 +3671,9 @@ export function PlayerModal({
                           setAudioMenuOpen(false);
                           setSubSettingsOpen((v) => !v);
                         }}
-                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors ${
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors whitespace-nowrap ${
                           subSettingsOpen || subtitlesUserEnabled
-                            ? 'bg-white text-black border-white'
+                            ? 'bg-[#e50914] border-red-400 text-white'
                             : 'bg-black/60 hover:bg-black/80 border-white/15 text-zinc-100'
                         }`}
                       >
@@ -3291,11 +3681,23 @@ export function PlayerModal({
                         <span className="hidden sm:inline">
                           {subtitlesUserEnabled
                             ? activeSubtitleLang === 'ar'
-                              ? 'Sub AR'
-                              : 'Sub ES'
-                            : 'Subtítulos'}
+                              ? 'CC AR'
+                              : 'CC ES'
+                            : 'CC'}
                         </span>
-                        <Settings className="w-3 h-3 opacity-80" />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const speeds = [1, 1.25, 1.5, 2, 0.75];
+                          const idx = speeds.indexOf(playbackRate);
+                          setPlaybackRate(speeds[(idx + 1) % speeds.length]);
+                        }}
+                        title="Velocidad de reproducción"
+                        className="px-2 py-1 rounded-lg bg-black/60 hover:bg-black/80 border border-white/15 text-[11px] text-zinc-100 font-bold font-mono-nums whitespace-nowrap"
+                      >
+                        {playbackRate}x
                       </button>
 
                       {hlsQualities.length > 0 && (
@@ -3317,6 +3719,18 @@ export function PlayerModal({
                           ))}
                         </select>
                       )}
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAudioMenuOpen(false);
+                          setSubSettingsOpen((v) => !v);
+                        }}
+                        aria-label="Ajustes del reproductor"
+                        className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors"
+                      >
+                        <Settings className="w-4 h-4" />
+                      </button>
 
                       <button
                         type="button"
@@ -3365,7 +3779,7 @@ export function PlayerModal({
                 </div>
                 <div className="space-y-1.5 max-w-lg">
                   <p className="text-sm sm:text-base font-bold text-white">
-                    {activeHtml5Preset.nombre}
+                    {displayTitle}
                   </p>
                   <p className="text-xs text-zinc-400">
                     {resolvingWorkerPreset
@@ -3409,705 +3823,442 @@ export function PlayerModal({
                 )}
               </div>
             ) : activeIframeUrl ? (
-              <iframe
-                src={activeIframeUrl}
-                title={`Reproductor ${titulo}`}
-                className="w-full h-full border-0"
-                allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
-                referrerPolicy="origin"
-              />
+              <div className="relative w-full h-full">
+                <iframe
+                  src={activeIframeUrl}
+                  title={`Reproductor ${displayTitle}`}
+                  className="w-full h-full border-0"
+                  allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
+                  referrerPolicy="origin"
+                />
+                <div className="absolute top-3 right-3 z-20 flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void switchAudioTrack('orig')}
+                    className="px-2.5 py-1.5 rounded-lg bg-black/80 hover:bg-[#e50914] border border-white/20 text-white text-[11px] font-bold shadow-lg transition-colors"
+                  >
+                    Volver a Original HTML5
+                  </button>
+                </div>
+              </div>
             ) : (
               <div className="w-full h-full flex items-center justify-center text-sm text-zinc-400">
                 {imdbLoading
                   ? 'Buscando servidor doblado al español...'
-                  : 'Selecciona un reproductor HTML5 o embed debajo.'}
+                  : 'Cargando reproductor...'}
               </div>
             )}
           </div>
 
-          {/* Synchronized Playback Controls Bar */}
-          <div className={`bg-[#11121a] border-t border-white/10 px-4 sm:px-6 py-3 space-y-2.5 ${!canPlay ? 'opacity-45 pointer-events-none select-none' : ''}`}>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-                <button
-                  type="button"
-                  data-tv-default="true"
-                  onClick={handleTogglePlayPause}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-white hover:bg-zinc-200 text-black text-xs font-bold transition-colors whitespace-nowrap"
-                >
-                  {isPlaying ? (
-                    <Pause className="w-3.5 h-3.5" />
-                  ) : (
-                    <Play className="w-3.5 h-3.5 fill-current" />
-                  )}
-                  <span>{isPlaying ? 'Pausar' : 'Reanudar'}</span>
-                </button>
+          {autoFallbackNotice && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-xl bg-amber-500/10 border border-amber-400/25 text-xs text-amber-200">
+              <span>{autoFallbackNotice}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  autoExtractKeyRef.current = '';
+                  void extractUnifiedStreams({ fresh: true, desiredAudio: activeAudioGroup });
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-400/20 hover:bg-amber-400/30 text-amber-100 font-semibold whitespace-nowrap"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Reintentar HTML5</span>
+              </button>
+            </div>
+          )}
 
+          {/* Clean Info & Actions Card Directly Under Player (anime-site style) */}
+          <div className="rounded-xl bg-[#111219] border border-white/10 px-4 sm:px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="min-w-0 space-y-1">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-[#f97316] truncate">
+                {displayTitle}
+              </p>
+              <h3 className="text-base sm:text-xl font-extrabold text-white tracking-tight text-balance truncate">
+                {tipo === 'tv'
+                  ? `T${temporada} E${episodio} – ${currentEpisodeObj?.name || displayTitle}`
+                  : displayTitle}
+              </h3>
+              <div className="flex flex-wrap items-center gap-1.5 text-xs text-zinc-400 font-mono-nums">
+                <span>{audioStatusLabel}</span>
+                <span aria-hidden="true">·</span>
+                <span>Subtítulos: {subtitleStatusLabel}</span>
+                <span aria-hidden="true">·</span>
+                <span>Calidad {detectedQualityLabel}</span>
+                <span aria-hidden="true">·</span>
+                <span>{serverGroup === 'direct' ? 'Sin anuncios' : activeServerLabel}</span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {onToggleMyList && (
                 <button
                   type="button"
-                  onClick={() => handleSeekDelta(-300)}
-                  className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-xs font-semibold font-mono-nums transition-colors"
+                  onClick={() => onToggleMyList(sidebarItem, tipo)}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
+                    isInMyList
+                      ? 'bg-white text-black border-white'
+                      : 'bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border-white/10'
+                  }`}
                 >
-                  -5 min
+                  {isInMyList ? <Check className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+                  <span>Mi Lista</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => handleSeekDelta(-10)}
-                  className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-xs font-semibold font-mono-nums transition-colors"
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (serverGroup !== 'direct') {
+                    void switchAudioTrack('orig');
+                  } else {
+                    setAudioMenuOpen((v) => !v);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-white/10 text-xs font-semibold transition-colors whitespace-nowrap"
+              >
+                <span>{serverGroup !== 'direct' ? 'Volver a HTML5' : 'Audio / Espejos'}</span>
+              </button>
+
+              {tipo === 'tv' && (
+                <>
+                  <button
+                    type="button"
+                    disabled={episodio <= 1}
+                    onClick={() => void handleSwitchEpisode(episodio - 1)}
+                    className="inline-flex items-center gap-1 px-3.5 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 disabled:opacity-40 text-zinc-200 border border-white/10 text-xs font-semibold transition-colors whitespace-nowrap"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                    <span>Anterior</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={episodes.length > 0 && episodio >= episodes.length}
+                    onClick={() => void handleSwitchEpisode(episodio + 1)}
+                    className="inline-flex items-center gap-1 px-4 py-2 rounded-lg bg-[#e50914] hover:bg-red-600 disabled:opacity-40 text-white text-xs font-bold transition-colors whitespace-nowrap"
+                  >
+                    <span>Siguiente</span>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          {/* Clean Seasons & Episodes Panel (TV Series) */}
+          {tipo === 'tv' && (
+            <div className="rounded-xl bg-[#111219] border border-white/10 p-4 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h4 className="text-sm font-bold text-white">
+                    Episodios ({episodes.length || 1})
+                  </h4>
+                  {availableSeasons.length > 1 && (
+                    <div className="flex flex-wrap items-center gap-1">
+                      {availableSeasons.map((s) => (
+                        <button
+                          key={s.season_number}
+                          type="button"
+                          onClick={() => void handleSwitchSeason(s.season_number)}
+                          className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${
+                            temporada === s.season_number
+                              ? 'bg-[#e50914] text-white'
+                              : 'bg-zinc-900 hover:bg-zinc-800 text-zinc-300'
+                          }`}
+                        >
+                          T{s.season_number}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const parsed = Number(jumpEpisodeInput.trim());
+                    if (Number.isFinite(parsed) && parsed >= 1) {
+                      void handleSwitchEpisode(Math.floor(parsed));
+                    }
+                  }}
+                  className="flex items-center gap-1.5"
                 >
-                  -10s
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSeekDelta(-5)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-white text-xs font-bold font-mono-nums border border-white/10 transition-colors"
-                >
-                  <RotateCcw className="w-3 h-3" />
-                  <span>-5s</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSeekDelta(5)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#e50914] hover:bg-red-600 text-white text-xs font-bold font-mono-nums transition-colors"
-                >
-                  <span>+5s</span>
-                  <RotateCw className="w-3 h-3" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSeekDelta(10)}
-                  className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-xs font-semibold font-mono-nums transition-colors"
-                >
-                  +10s
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSeekDelta(300)}
-                  className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-xs font-semibold font-mono-nums transition-colors"
-                >
-                  +5 min
-                </button>
+                  <input
+                    type="number"
+                    min={1}
+                    max={episodes.length || 5000}
+                    value={jumpEpisodeInput}
+                    onChange={(e) => setJumpEpisodeInput(e.target.value)}
+                    placeholder="Ir al ep..."
+                    aria-label="Ir al episodio"
+                    className="w-28 px-2.5 py-1.5 rounded-lg bg-[#0b0c12] border border-white/10 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-white/30 font-mono-nums"
+                  />
+                  <button
+                    type="submit"
+                    className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-white text-xs font-semibold transition-colors"
+                  >
+                    Ir
+                  </button>
+                </form>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2.5">
-                {hlsAudioTracks.length > 1 && serverGroup === 'direct' && (
-                  <select
-                    aria-label="Idioma de audio"
-                    value={selectedAudioTrack}
-                    onChange={(e) => {
-                      const trackId = Number(e.target.value);
-                      setSelectedAudioTrack(trackId);
-                      if (hlsRef.current) {
-                        hlsRef.current.audioTrack = trackId;
-                      }
-                    }}
-                    className="px-2.5 py-1 rounded-lg bg-zinc-900 border border-white/15 text-xs text-white font-semibold focus:outline-none"
-                  >
-                    {hlsAudioTracks.map((tr) => (
-                      <option key={tr.id} value={tr.id}>
-                        Audio: {tr.label}
-                      </option>
-                    ))}
-                  </select>
-                )}
+              {episodes.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {episodes.map((ep) => {
+                    const epNum = ep.episode_number;
+                    const active = epNum === episodio;
+                    return (
+                      <button
+                        key={epNum}
+                        type="button"
+                        title={ep.name || `Episodio ${epNum}`}
+                        onClick={() => void handleSwitchEpisode(epNum)}
+                        className={`min-w-[2.5rem] px-3 py-1.5 rounded-lg text-xs font-bold font-mono-nums transition-colors ${
+                          active
+                            ? 'bg-[#e50914] text-white shadow'
+                            : 'bg-[#191b26] hover:bg-[#232637] text-zinc-200 border border-white/5'
+                        }`}
+                      >
+                        {epNum}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
 
-                {hlsQualities.length > 0 && serverGroup === 'direct' && (
-                  <select
-                    aria-label="Calidad de vídeo"
-                    value={selectedHlsLevel}
-                    onChange={(e) => {
-                      const lvl = Number(e.target.value);
-                      setSelectedHlsLevel(lvl);
-                      if (hlsRef.current) {
-                        hlsRef.current.currentLevel = lvl;
-                      }
-                    }}
-                    className="px-2.5 py-1 rounded-lg bg-zinc-900 border border-white/15 text-xs text-white font-semibold focus:outline-none"
-                  >
-                    <option value={-1}>Calidad Auto (Máx.)</option>
-                    {hlsQualities.map((q) => (
-                      <option key={q.levelIndex} value={q.levelIndex}>
-                        {q.label}
-                      </option>
-                    ))}
-                  </select>
-                )}
-
-                <span className="font-mono-nums text-xs sm:text-sm font-semibold text-white">
-                  {formatClock(displayClockSec)}
-                  {durationSeconds > 0 ? ` / ${formatClock(durationSeconds)}` : ''}
-                </span>
-
-                {roomId && (
-                  <>
+        {/* Right Sidebar: Watch2Together Room (when active) + Poster, Metadata & Related Titles */}
+        <aside className="lg:col-span-4 xl:col-span-3 flex flex-col gap-4">
+          {isWatchRoom && (
+            <div className="rounded-xl bg-[#111219] border border-white/10 flex flex-col overflow-hidden">
+              <div className="p-4 border-b border-white/10 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Users className="w-4 h-4 text-[#e50914]" />
+                    <h3 className="text-xs font-bold text-white">
+                      En sala ({participants.length} / {MAX_WATCH_ROOM_PARTICIPANTS})
+                    </h3>
+                  </div>
+                  <div className="flex items-center gap-1.5">
                     <button
                       type="button"
                       onClick={handleManualResync}
                       title="Resincronizar al segundo de la sala"
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium"
+                      className="p-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
-                      <span>Resincronizar</span>
                     </button>
                     <button
                       type="button"
-                      onClick={handleCopyRoomLink}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium"
-                    >
-                      <Link2 className="w-3.5 h-3.5" />
-                      <span>Copiar enlace</span>
-                    </button>
-                  </>
-                )}
-              </div>
-            </div>
-
-            {/* Interactive Timeline Bar */}
-            <input
-              type="range"
-              aria-label="Posición sincronizada de reproducción"
-              min={0}
-              max={effectiveMaxDur}
-              value={Math.min(effectiveMaxDur, Math.floor(displayClockSec))}
-              onChange={(e) => handleSeekAbsolute(Number(e.target.value))}
-              className="w-full accent-[#e50914] cursor-pointer h-1.5"
-            />
-          </div>
-
-          {/* 6 Dedicated HTML5 Synced Servers + Embed Fallback Panel */}
-          <div className={`bg-[#0c0d14] border-t border-white/10 px-4 sm:px-6 py-4 space-y-4 ${!canPlay ? 'opacity-50 pointer-events-none select-none' : ''}`}>
-            {/* 6 HTML5 Watch2Together Servers */}
-            <div
-              ref={serversSectionRef}
-              className="rounded-2xl border border-[#e50914]/35 bg-gradient-to-br from-[#17121c] to-[#11131d] p-3.5 space-y-3"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Captions className="w-4 h-4 text-[#e50914]" />
-                  <h3 className="text-xs sm:text-sm font-bold text-white">
-                    6 Reproductores HTML5 Sincronizados · Máxima Calidad
-                  </h3>
-                </div>
-                <span className="text-[11px] text-emerald-300 font-medium">
-                  Sin anuncios · Play / Pausa / +5s exactos hasta 10 personas
-                </span>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-2">
-                {HTML5_PRESETS.map((preset) => {
-                  const isActive =
-                    serverGroup === 'direct' && serverIdx === preset.serverIdx;
-                  const isArabicPro = preset.modeKey === 'sub-ar-pro';
-                  return (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      onClick={() => handleSelectHtml5Preset(preset.serverIdx)}
-                      className={`text-left p-3 rounded-xl border transition-all ${
-                        isActive
-                          ? 'bg-[#e50914] border-red-400 text-white shadow-lg shadow-red-950/40'
-                          : isArabicPro
-                            ? 'bg-[#121f22] hover:bg-[#18292d] border-emerald-400/35 text-zinc-100'
-                            : 'bg-[#171a26] hover:bg-[#1e2233] border-white/10 text-zinc-200'
+                      onClick={handleToggleMic}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors ${
+                        micActive
+                          ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'
+                          : 'bg-zinc-800 hover:bg-zinc-700 border-white/10 text-zinc-300'
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-bold">{preset.shortLabel}</span>
-                        <span
-                          className={`text-[10px] font-mono-nums px-1.5 py-0.5 rounded shrink-0 ${
-                            isActive
-                              ? 'bg-black/30 text-white'
-                              : isArabicPro
-                                ? 'bg-emerald-500/20 text-emerald-200'
-                                : 'bg-black/40 text-zinc-300'
-                          }`}
-                        >
-                          {preset.langTag}
-                        </span>
-                      </div>
-                      <p
-                        className={`text-[11px] mt-1 line-clamp-2 ${
-                          isActive ? 'text-white/90' : 'text-zinc-400'
-                        }`}
-                      >
-                        {preset.description}
-                      </p>
+                      {micActive ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
+                      <span>{micActive ? 'Micro ON' : 'Micro OFF'}</span>
                     </button>
-                  );
-                })}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                  {participants.slice(0, MAX_WATCH_ROOM_PARTICIPANTS).map((p) => (
+                    <div key={p.uid} className="flex items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <AvatarImage src={p.photoUrl} name={p.displayName} sizeClass="w-6 h-6" />
+                        <span className="text-zinc-200 truncate">{p.displayName}</span>
+                        {roomDoc?.hostUid === p.uid && (
+                          <span className="text-[10px] text-amber-300 font-semibold">Host</span>
+                        )}
+                      </div>
+                      {p.micActive && <Mic className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
+                    </div>
+                  ))}
+                </div>
               </div>
 
-              {serverGroup === 'direct' && availableMirrors.length > 0 && (
-                <div className="space-y-2 rounded-xl bg-black/35 border border-white/10 p-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[11px] font-semibold text-emerald-300">
-                      {isDubPreset(activeHtml5Preset.modeKey)
-                        ? `Espejos verificados en Español (${availableMirrors.length})`
-                        : `Espejos HTML5 verificados (${availableMirrors.length})`}
-                    </span>
-                    <span className="text-[11px] text-zinc-400">
-                      Cambio automático si un espejo tarda o se traba
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {availableMirrors.map((mirror) => {
-                      const active = activeMirrorId === mirror.id;
-                      const cleanUrl = sanitizeDirectStreamUrl(mirror.videoUrl);
-                      const wasSkipped = Boolean(
-                        cleanUrl && failedMirrorUrlsRef.current.has(cleanUrl) && !active
-                      );
-                      return (
-                        <button
-                          key={mirror.id}
-                          type="button"
-                          onClick={() => handleSelectHtml5Mirror(mirror)}
-                          className={`inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors ${
-                            active
-                              ? 'bg-emerald-500 border-emerald-300 text-black'
-                              : wasSkipped
-                                ? 'bg-[#171923] hover:bg-[#222637] border-red-400/25 text-zinc-400 opacity-70'
-                                : 'bg-[#1b2030] hover:bg-[#252b40] border-white/10 text-zinc-100'
-                          }`}
-                        >
-                          <span>{mirror.label}</span>
-                          {typeof mirror.latencyMs === 'number' && (
-                            <span
-                              className={`font-mono-nums text-[10px] ${
-                                active ? 'text-black/75' : 'text-zinc-400'
-                              }`}
-                            >
-                              {mirror.latencyMs}ms
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  {availableSubtitles.length > 0 && (
-                    <div className="pt-2 border-t border-white/10 flex flex-wrap items-center gap-1.5">
-                      <span className="text-[11px] font-semibold text-zinc-300 mr-1">
-                        Subtítulos HTML:
-                      </span>
-                      <button
-                        type="button"
-                        onClick={handleDisableSubtitles}
-                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
-                          !subtitlesUserEnabled
-                            ? 'bg-[#e50914] text-white border-red-400'
-                            : 'bg-[#171923] hover:bg-[#222637] border-white/10 text-zinc-200'
-                        }`}
-                      >
-                        Desactivados
-                      </button>
-                      {availableSubtitles.map((sub) => {
-                        const isActiveSub = subtitlesUserEnabled && activeSubtitleId === sub.id;
-                        return (
-                          <button
-                            key={sub.id}
-                            type="button"
-                            onClick={() => handleSelectHtml5Subtitle(sub)}
-                            className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
-                              isActiveSub
-                                ? 'bg-white text-black border-white'
-                                : 'bg-[#171923] hover:bg-[#222637] border-white/10 text-zinc-200'
-                            }`}
-                          >
-                            {sub.label}
-                          </button>
-                        );
-                      })}
+              <div className="overflow-y-auto p-3.5 space-y-2.5 max-h-56 min-h-[140px]">
+                {roomMessages.length === 0 ? (
+                  <p className="text-center text-xs text-zinc-500 py-6">
+                    Chat de sala vacío. Saluda a los participantes.
+                  </p>
+                ) : (
+                  roomMessages.map((msg) => (
+                    <div key={msg.id} className="flex items-start gap-2">
+                      <AvatarImage src={msg.senderPhoto} name={msg.senderName} sizeClass="w-6 h-6" />
+                      <div className="min-w-0 flex-1">
+                        <span className="text-[11px] font-semibold text-zinc-300">
+                          {msg.senderName}
+                        </span>
+                        <p className="text-xs text-zinc-100 break-words">{msg.text}</p>
+                      </div>
                     </div>
-                  )}
-                </div>
-              )}
+                  ))
+                )}
+                <div ref={roomChatEndRef} />
+              </div>
 
-              {autoFallbackNotice && (
-                <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-400/25 text-xs text-amber-200">
-                  <span>{autoFallbackNotice}</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      autoExtractKeyRef.current = '';
-                      void extractUnifiedStreams({ fresh: true, desiredAudio: activeAudioGroup });
-                    }}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-400/20 hover:bg-amber-400/30 text-amber-100 font-semibold whitespace-nowrap"
-                  >
-                    <RefreshCw className="w-3 h-3" />
-                    <span>Reintentar HTML5</span>
-                  </button>
-                </div>
-              )}
-
-              {/* Collapsible Optional Manual Stream + Subtitle URL Override */}
-              <div className="pt-0.5">
+              <form
+                onSubmit={handleSendRoomChat}
+                className="p-3 border-t border-white/10 flex items-center gap-1.5"
+              >
+                <input
+                  ref={roomChatInputRef}
+                  type="text"
+                  aria-label="Chat de la sala"
+                  maxLength={1000}
+                  value={roomChatText}
+                  onChange={(e) => setRoomChatText(e.target.value)}
+                  placeholder="Chat de la sala..."
+                  className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-zinc-900 border border-white/15 text-xs text-white placeholder-zinc-500 focus:outline-none"
+                />
                 <button
                   type="button"
-                  onClick={() => setShowManualDirectForm((v) => !v)}
-                  className="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-400 hover:text-zinc-200 transition-colors"
+                  onClick={() =>
+                    roomChatInputRef.current &&
+                    openVirtualKeyboardForElement(roomChatInputRef.current)
+                  }
+                  aria-label="Teclado en pantalla para chat de sala"
+                  title="Teclado en pantalla"
+                  className="w-9 h-9 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-200 flex items-center justify-center shrink-0"
                 >
-                  <ChevronDown
-                    className={`w-3.5 h-3.5 transition-transform ${
-                      showManualDirectForm ? 'rotate-180' : ''
-                    }`}
-                  />
-                  <span>Enlace directo o subtítulo personalizado (opcional)</span>
+                  <Keyboard className="w-3.5 h-3.5" />
                 </button>
-
-                {showManualDirectForm && (
-                  <form
-                    onSubmit={handleLoadDirectVideo}
-                    className="grid grid-cols-1 md:grid-cols-12 gap-2 pt-2.5"
-                  >
-                    <div className="md:col-span-6 flex items-center gap-1.5">
-                      <input
-                        ref={directUrlInputRef}
-                        type="url"
-                        aria-label="URL del vídeo HTML5"
-                        value={directUrlInput}
-                        onChange={(e) => setDirectUrlInput(e.target.value)}
-                        placeholder="URL del vídeo HTML5 (.mp4, .m3u8 HLS o .webm)..."
-                        className="flex-1 min-w-0 px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/15 text-xs text-white placeholder-zinc-500 focus:outline-none focus:ring-1 focus:ring-white/30"
-                      />
-                      <button
-                        type="button"
-                        onClick={() =>
-                          directUrlInputRef.current &&
-                          openVirtualKeyboardForElement(directUrlInputRef.current)
-                        }
-                        aria-label="Teclado en pantalla para URL del vídeo"
-                        title="Teclado en pantalla"
-                        className="w-9 h-9 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-200 flex items-center justify-center shrink-0"
-                      >
-                        <Keyboard className="w-4 h-4" />
-                      </button>
-                    </div>
-                    <div className="md:col-span-4 flex items-center gap-1.5">
-                      <input
-                        ref={subtitleUrlInputRef}
-                        type="url"
-                        aria-label="URL subtítulos personalizados"
-                        value={subtitleUrlInput}
-                        onChange={(e) => setSubtitleUrlInput(e.target.value)}
-                        placeholder={
-                          isArabicPresetMode(activeHtml5Preset.modeKey)
-                            ? 'URL subtítulos Árabe (.vtt / .srt) opcional...'
-                            : 'URL subtítulos Español / Árabe (.vtt / .srt) opcional...'
-                        }
-                        className="flex-1 min-w-0 px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/15 text-xs text-white placeholder-zinc-500 focus:outline-none focus:ring-1 focus:ring-white/30"
-                      />
-                      <button
-                        type="button"
-                        onClick={() =>
-                          subtitleUrlInputRef.current &&
-                          openVirtualKeyboardForElement(subtitleUrlInputRef.current)
-                        }
-                        aria-label="Teclado en pantalla para URL de subtítulos"
-                        title="Teclado en pantalla"
-                        className="w-9 h-9 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-200 flex items-center justify-center shrink-0"
-                      >
-                        <Keyboard className="w-4 h-4" />
-                      </button>
-                    </div>
-                    <button
-                      type="submit"
-                      className="md:col-span-2 px-4 py-2 rounded-xl bg-white hover:bg-zinc-200 text-xs font-bold text-black whitespace-nowrap transition-colors"
-                    >
-                      Cargar HTML5
-                    </button>
-                  </form>
-                )}
-              </div>
+                <button
+                  type="submit"
+                  disabled={!roomChatText.trim() || roomFull}
+                  aria-label="Enviar mensaje a sala"
+                  className="w-9 h-9 rounded-xl bg-white hover:bg-zinc-200 text-black flex items-center justify-center disabled:opacity-40 shrink-0"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                </button>
+              </form>
             </div>
+          )}
 
-            {/* Alternative Embed Servers */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <div className="rounded-xl border border-emerald-500/30 bg-[#121622]/90 p-3 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="font-semibold text-emerald-300">
-                    Servidores Doblados al Español (Latino / Castellano)
-                  </span>
-                  <span className="text-[11px] text-emerald-400/90">
-                    Solo español real verificado
-                  </span>
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  {dubProviders.map((prov) => {
-                    const active =
-                      serverGroup !== 'direct' &&
-                      !activeSpanishMirrorUrl &&
-                      activeProvider?.id === prov.id;
-                    return (
-                      <button
-                        key={prov.id}
-                        type="button"
-                        onClick={() => handleSelectEmbedServer(prov.id)}
-                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                          active
-                            ? 'bg-[#e50914] border border-red-400/60 text-white'
-                            : 'bg-[#1b2030] hover:bg-[#252b40] border border-white/10 text-zinc-200'
-                        }`}
-                      >
-                        <span>{prov.nombre}</span>
-                        <span className="text-[10px] opacity-80">{prov.langTag}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {/* Live verified LAT / ESP mirrors decrypted from Embed69 + Xupalace + Vimeus + PelisPlusHD */}
-                <div className="pt-1 border-t border-white/10 space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                    <span className="font-medium text-zinc-300">
-                      {loadingSpanishMirrors
-                        ? 'Verificando espejos reales en español...'
-                        : spanishMirrors.length > 0
-                          ? `Espejos directos LAT / ESP (${filteredSpanishMirrors.length}/${spanishMirrors.length})`
-                          : 'No se encontraron espejos extra para este título todavía.'}
-                    </span>
-                    <div className="flex items-center gap-1">
-                      {loadingSpanishMirrors ? (
-                        <Loader2 className="w-3.5 h-3.5 text-emerald-300 animate-spin" />
-                      ) : spanishMirrors.length > 0 ? (
-                        (['ALL', 'LAT', 'ESP'] as const).map((langOpt) => (
-                          <button
-                            key={langOpt}
-                            type="button"
-                            onClick={() => setSpanishLangFilter(langOpt)}
-                            className={`px-2 py-0.5 rounded text-[10px] font-bold transition-colors ${
-                              spanishLangFilter === langOpt
-                                ? 'bg-emerald-500 text-black'
-                                : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-300'
-                            }`}
-                          >
-                            {langOpt === 'ALL' ? 'Todos' : langOpt === 'LAT' ? 'Latino' : 'Castellano'}
-                          </button>
-                        ))
-                      ) : null}
-                    </div>
-                  </div>
-                  {filteredSpanishMirrors.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5">
-                      {filteredSpanishMirrors.map((mirror) => {
-                        const active =
-                          serverGroup !== 'direct' &&
-                          activeSpanishMirrorUrl === mirror.embedUrl;
-                        return (
-                          <button
-                            key={mirror.id}
-                            type="button"
-                            onClick={() => handleSelectSpanishMirror(mirror)}
-                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
-                              active
-                                ? 'bg-emerald-500 border-emerald-300 text-black'
-                                : 'bg-[#161c2c] hover:bg-[#212a40] border-emerald-500/25 text-zinc-100'
-                            }`}
-                          >
-                            <span>{mirror.label}</span>
-                            <span
-                              className={`text-[9px] font-mono-nums px-1 py-0.5 rounded ${
-                                active
-                                  ? 'bg-black/20 text-black'
-                                  : mirror.lang === 'ESP'
-                                    ? 'bg-amber-500/20 text-amber-200'
-                                    : 'bg-emerald-500/20 text-emerald-200'
-                              }`}
-                            >
-                              {mirror.lang}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
+          {/* Media Info Sidebar Card (matching anime-site sidebar) */}
+          <div className="rounded-xl bg-[#111219] border border-white/10 p-4 space-y-3.5">
+            {posterUrl ? (
+              <div className="w-44 lg:w-full max-w-[240px] mx-auto aspect-[2/3] rounded-xl overflow-hidden border border-white/10 shadow-2xl bg-zinc-900">
+                <img
+                  src={posterUrl}
+                  alt={displayTitle}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
               </div>
-
-              <div className="rounded-xl border border-indigo-400/25 bg-[#121622]/90 p-3 space-y-2">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-semibold text-indigo-300">
-                    Servidores Embed Subtitulados (VO / SUB)
-                  </span>
-                  <span className="text-[11px] text-indigo-300/80">Sub Español · VOSE</span>
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  {subProviders.map((prov) => {
-                    const active = serverGroup !== 'direct' && activeProvider?.id === prov.id;
-                    return (
-                      <button
-                        key={prov.id}
-                        type="button"
-                        onClick={() => handleSelectEmbedServer(prov.id)}
-                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                          active
-                            ? 'bg-[#e50914] border border-red-400/60 text-white'
-                            : 'bg-[#1b2030] hover:bg-[#252b40] border border-white/10 text-zinc-200'
-                        }`}
-                      >
-                        <span>{prov.nombre}</span>
-                        <span className="text-[10px] opacity-80">{prov.langTag}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-
-            {/* TV Episode Pills */}
-            {tipo === 'tv' && episodes.length > 0 && (
-              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-1">
-                {episodes.map((ep) => {
-                  const epNum = ep.episode_number;
-                  const active = epNum === episodio;
-                  return (
-                    <button
-                      key={epNum}
-                      type="button"
-                      onClick={() => {
-                        setEpisodio(epNum);
-                        setSpanishMirrors([]);
-                        setActiveSpanishMirrorUrl('');
-                        setActiveSpanishMirrorLabel('');
-                        onEpisodeUrlChange?.(temporada, epNum);
-                        if (serverGroup === 'direct') {
-                          setPresetStreams({});
-                          setResolvedBundle(null);
-                          resolvedBundleRef.current = null;
-                          setAvailableMirrors([]);
-                          setActiveMirrorId('');
-                          failedMirrorUrlsRef.current.clear();
-                          setActiveDirectUrl('');
-                          autoExtractKeyRef.current = '';
-                          void extractUnifiedStreams({
-                            desiredAudio: activeAudioGroup,
-                            seasonOverride: temporada,
-                            episodeOverride: epNum,
-                          });
-                        } else {
-                          broadcastRoomUpdate({
-                            isPlaying,
-                            positionSeconds: 0,
-                            durationSeconds: 0,
-                            season: temporada,
-                            episode: epNum,
-                          });
-                        }
-                      }}
-                      className={`px-2.5 py-1 rounded-md text-xs font-mono-nums shrink-0 ${
-                        active
-                          ? 'bg-white text-black font-bold'
-                          : 'bg-zinc-900 text-zinc-300 hover:bg-zinc-800'
-                      }`}
-                    >
-                      E{epNum}
-                    </button>
-                  );
-                })}
+            ) : (
+              <div className="w-44 lg:w-full max-w-[240px] mx-auto aspect-[2/3] rounded-xl border border-white/10 bg-gradient-to-br from-zinc-900 to-black flex items-center justify-center p-4 text-center">
+                <span className="text-sm font-bold text-zinc-400">{displayTitle}</span>
               </div>
             )}
-          </div>
-        </div>
 
-        {/* Watch2Together Side Panel */}
-        {isWatchRoom && (
-          <aside className="lg:col-span-3 bg-[#101118] border-t lg:border-t-0 lg:border-l border-white/10 flex flex-col h-[480px] lg:h-auto">
-            {/* Participants + Mic */}
-            <div className="p-4 border-b border-white/10 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Users className="w-4 h-4 text-[#e50914]" />
-                  <h3 className="text-xs font-bold text-white">
-                    En sala ({participants.length} / {MAX_WATCH_ROOM_PARTICIPANTS})
-                  </h3>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleToggleMic}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors ${
-                    micActive
-                      ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'
-                      : 'bg-zinc-800 hover:bg-zinc-700 border-white/10 text-zinc-300'
-                  }`}
-                >
-                  {micActive ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
-                  <span>{micActive ? 'Micro ON' : 'Micro OFF'}</span>
-                </button>
-              </div>
-
-              <div className="space-y-1.5 max-h-44 overflow-y-auto">
-                {participants.slice(0, MAX_WATCH_ROOM_PARTICIPANTS).map((p) => (
-                  <div key={p.uid} className="flex items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <AvatarImage src={p.photoUrl} name={p.displayName} sizeClass="w-6 h-6" />
-                      <span className="text-zinc-200 truncate">{p.displayName}</span>
-                      {roomDoc?.hostUid === p.uid && (
-                        <span className="text-[10px] text-amber-300 font-semibold">Host</span>
-                      )}
-                    </div>
-                    {p.micActive && <Mic className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            {/* Room Chat */}
-            <div className="flex-1 overflow-y-auto p-3.5 space-y-2.5 min-h-[180px]">
-              {roomMessages.length === 0 ? (
-                <p className="text-center text-xs text-zinc-500 py-8">
-                  Chat de sala vacío. Saluda a los participantes.
-                </p>
-              ) : (
-                roomMessages.map((msg) => (
-                  <div key={msg.id} className="flex items-start gap-2">
-                    <AvatarImage src={msg.senderPhoto} name={msg.senderName} sizeClass="w-6 h-6" />
-                    <div className="min-w-0 flex-1">
-                      <span className="text-[11px] font-semibold text-zinc-300">
-                        {msg.senderName}
-                      </span>
-                      <p className="text-xs text-zinc-100 break-words">{msg.text}</p>
-                    </div>
-                  </div>
-                ))
+            <div className="space-y-1">
+              <h3 className="text-base sm:text-lg font-extrabold text-white leading-snug text-balance">
+                {displayTitle}
+              </h3>
+              {originalTitleText && originalTitleText !== displayTitle && (
+                <p className="text-xs text-zinc-400">{originalTitleText}</p>
               )}
-              <div ref={roomChatEndRef} />
             </div>
 
-            <form
-              onSubmit={handleSendRoomChat}
-              className="p-3 border-t border-white/10 flex items-center gap-1.5"
-            >
-              <input
-                ref={roomChatInputRef}
-                type="text"
-                aria-label="Chat de la sala"
-                maxLength={1000}
-                value={roomChatText}
-                onChange={(e) => setRoomChatText(e.target.value)}
-                placeholder="Chat de la sala..."
-                className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-zinc-900 border border-white/15 text-xs text-white placeholder-zinc-500 focus:outline-none"
-              />
+            {onToggleFavorite && (
               <button
                 type="button"
-                onClick={() =>
-                  roomChatInputRef.current &&
-                  openVirtualKeyboardForElement(roomChatInputRef.current)
-                }
-                aria-label="Teclado en pantalla para chat de sala"
-                title="Teclado en pantalla"
-                className="w-9 h-9 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-200 flex items-center justify-center shrink-0"
+                onClick={() => onToggleFavorite(sidebarItem, tipo)}
+                className={`w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-xs font-bold border transition-colors ${
+                  isFavorite
+                    ? 'bg-[#e50914] border-red-400 text-white'
+                    : 'bg-[#191b26] hover:bg-[#232637] border-white/10 text-zinc-100'
+                }`}
               >
-                <Keyboard className="w-3.5 h-3.5" />
+                <Heart className={`w-3.5 h-3.5 ${isFavorite ? 'fill-current' : ''}`} />
+                <span>{isFavorite ? 'En Favoritos' : 'Me gusta / Favorito'}</span>
               </button>
-              <button
-                type="submit"
-                disabled={!roomChatText.trim() || roomFull}
-                aria-label="Enviar mensaje a sala"
-                className="w-9 h-9 rounded-xl bg-white hover:bg-zinc-200 text-black flex items-center justify-center disabled:opacity-40 shrink-0"
-              >
-                <Send className="w-3.5 h-3.5" />
-              </button>
-            </form>
-          </aside>
-        )}
+            )}
+
+            <div className="flex flex-wrap items-center gap-1.5 text-xs text-zinc-400 font-mono-nums">
+              <span>{getDisplayTypeLabel(sidebarItem, tipo)}</span>
+              {releaseYear !== '—' && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>{releaseYear}</span>
+                </>
+              )}
+              {runtimeMinutes > 0 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>{runtimeMinutes} min</span>
+                </>
+              )}
+              <span aria-hidden="true">·</span>
+              <span className="text-amber-300">★ {getRating(sidebarItem)}</span>
+            </div>
+
+            {genresText && (
+              <p className="text-xs text-zinc-400 leading-relaxed">
+                <span className="text-zinc-300 font-semibold">Géneros: </span>
+                {genresText}
+              </p>
+            )}
+
+            {(sidebarDetail?.overview || target?.itemMeta?.overview) && (
+              <p className="text-xs sm:text-[13px] text-zinc-300 leading-relaxed line-clamp-6">
+                {sidebarDetail?.overview || target?.itemMeta?.overview}
+              </p>
+            )}
+          </div>
+
+          {/* Relacionados Vertical Stack */}
+          {relatedItems.length > 0 && (
+            <div className="rounded-xl bg-[#111219] border border-white/10 p-4 space-y-3">
+              <h4 className="text-xs font-bold text-zinc-200 uppercase tracking-wider flex items-center gap-1.5">
+                <Bookmark className="w-3.5 h-3.5 text-[#e50914]" />
+                <span>Relacionados</span>
+              </h4>
+              <div className="space-y-2">
+                {relatedItems.map((rel) => {
+                  const relType: MediaType =
+                    rel.media_type === 'tv' || rel.media_type === 'movie'
+                      ? rel.media_type
+                      : tipo;
+                  const relPoster = getPosterUrl(rel);
+                  const relTitle = getTitle(rel);
+                  return (
+                    <button
+                      key={`${relType}-${rel.id}`}
+                      type="button"
+                      onClick={() => onSelectRelatedMedia?.(rel, relType)}
+                      className="w-full flex items-center gap-3 p-1.5 rounded-lg hover:bg-white/5 text-left transition-colors group"
+                    >
+                      {relPoster ? (
+                        <img
+                          src={relPoster}
+                          alt={relTitle}
+                          referrerPolicy="no-referrer"
+                          className="w-11 h-16 rounded-md object-cover border border-white/10 shrink-0"
+                        />
+                      ) : (
+                        <div className="w-11 h-16 rounded-md bg-zinc-900 border border-white/10 shrink-0" />
+                      )}
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <p className="text-xs font-semibold text-zinc-100 group-hover:text-white line-clamp-2">
+                          {relTitle}
+                        </p>
+                        <p className="text-[11px] text-zinc-400 font-mono-nums">
+                          {getYear(rel)} · {getDisplayTypeLabel(rel, relType)}
+                        </p>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </aside>
       </div>
     </div>
   );

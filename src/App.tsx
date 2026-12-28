@@ -61,6 +61,7 @@ import type {
   WatchHistoryItem,
 } from './types/app';
 import { generateRoomCode, translateFirebaseError } from './utils/security';
+import { buildMediaSlugUrl, parseMediaSlugQuery } from './utils/slug';
 
 const LOCAL_STORAGE_KEYS = {
   API_KEY: '7movies_tmdb_key_v1',
@@ -88,6 +89,7 @@ interface ParsedAppRoute {
   roomId: string | null;
   mediaType?: MediaType;
   tmdbId?: number;
+  slugQuery?: string;
   season?: number;
   episode?: number;
 }
@@ -100,6 +102,30 @@ function clampPositiveInt(raw: string | undefined, max: number, fallback = 1): n
 
 function parseAppRoute(): ParsedAppRoute {
   if (typeof window === 'undefined') return { view: 'home', roomId: null };
+
+  const slugParsed = parseMediaSlugQuery(window.location.search);
+  if (slugParsed) {
+    if (slugParsed.tmdbId) {
+      return {
+        view: 'home',
+        roomId: null,
+        mediaType: slugParsed.mediaTypeHint || 'movie',
+        tmdbId: slugParsed.tmdbId,
+        season: slugParsed.season,
+        episode: slugParsed.episode,
+      };
+    }
+    if (slugParsed.queryTitle) {
+      return {
+        view: 'home',
+        roomId: null,
+        mediaType: slugParsed.mediaTypeHint || undefined,
+        slugQuery: slugParsed.queryTitle,
+        season: slugParsed.season,
+        episode: slugParsed.episode,
+      };
+    }
+  }
 
   const path = window.location.pathname.replace(/\/+$/, '') || '/';
   const movieMatch = path.match(/^\/movie\/(\d+)$/i);
@@ -156,17 +182,16 @@ function buildViewPath(view: ViewName): string {
 function buildMediaPath(
   mediaType: MediaType,
   tmdbId: number,
+  title = '',
   season = 1,
   episode = 1
 ): string {
-  return mediaType === 'tv'
-    ? `/tv/${tmdbId}/${season}/${episode}`
-    : `/movie/${tmdbId}`;
+  return buildMediaSlugUrl(mediaType, tmdbId, title, season, episode);
 }
 
 function pushAppUrl(path: string, replace = false): void {
   if (typeof window === 'undefined') return;
-  const current = `${window.location.pathname}${window.location.hash}`;
+  const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
   if (current === path) return;
   if (replace) {
     window.history.replaceState({}, '', path);
@@ -183,7 +208,7 @@ export default function App() {
     initialRoute.view === 'watch' ? 'home' : initialRoute.view
   );
   const [routeMediaLoading, setRouteMediaLoading] = useState<boolean>(
-    Boolean(initialRoute.mediaType && initialRoute.tmdbId)
+    Boolean((initialRoute.mediaType && initialRoute.tmdbId) || initialRoute.slugQuery)
   );
   const [libraryTab, setLibraryTab] = useState<LibraryTab>('mylist');
   const [searchOpen, setSearchOpen] = useState(false);
@@ -265,16 +290,39 @@ export default function App() {
     testFirestoreConnection();
   }, []);
 
-  // Open exact /movie/:id or /tv/:id/:season/:episode directly in Spanish
+  // Open exact ?slug=...&ep=... or legacy /movie/:id or /tv/:id/:season/:episode directly
   const openMediaFromRoute = useCallback(
     async (
-      mediaType: MediaType,
-      tmdbId: number,
+      mediaTypeArg: MediaType | undefined,
+      tmdbIdArg: number | undefined,
       season = 1,
-      episode = 1
+      episode = 1,
+      slugQuery = ''
     ) => {
       setRouteMediaLoading(true);
       try {
+        let mediaType: MediaType = mediaTypeArg || 'movie';
+        let tmdbId = tmdbIdArg || 0;
+
+        if (!tmdbId && slugQuery) {
+          const searchEndpoint = mediaTypeArg === 'tv' ? '/search/tv' : '/search/multi';
+          const searchData = await tmdbFetch<{ results?: MediaItem[] }>(
+            searchEndpoint,
+            { query: slugQuery },
+            apiKey,
+            tmdbLang
+          );
+          const firstHit = (searchData.results || []).find(
+            (r) => r.id && (r.media_type as string | undefined) !== 'person'
+          );
+          if (!firstHit) throw new Error('Slug not found');
+          tmdbId = firstHit.id;
+          mediaType =
+            firstHit.media_type === 'tv' || mediaTypeArg === 'tv' ? 'tv' : 'movie';
+        }
+
+        if (!tmdbId) throw new Error('Missing TMDB ID');
+
         const endpoint = mediaType === 'tv' ? `/tv/${tmdbId}` : `/movie/${tmdbId}`;
         const [detail, resolvedImdb, seasonData] = await Promise.all([
           tmdbFetch<MediaItem>(endpoint, {}, apiKey, tmdbLang),
@@ -289,12 +337,15 @@ export default function App() {
             : Promise.resolve({ episodes: [] as EpisodeSummary[] }),
         ]);
 
+        const resolvedTitle =
+          getTitle(detail) || (mediaType === 'tv' ? `Serie #${tmdbId}` : `Película #${tmdbId}`);
+
         setDetailTarget(null);
         setActiveWatchRoomId(null);
         setPlayerTarget({
           tipo: mediaType,
           id: tmdbId,
-          titulo: getTitle(detail) || (mediaType === 'tv' ? `Serie #${tmdbId}` : `Película #${tmdbId}`),
+          titulo: resolvedTitle,
           temporada: season,
           episodio: episode,
           imdbId: resolvedImdb || detail.external_ids?.imdb_id || '',
@@ -303,6 +354,7 @@ export default function App() {
           resumeSeconds: 0,
           preferredServerId: 'html5-orig',
         });
+        pushAppUrl(buildMediaPath(mediaType, tmdbId, resolvedTitle, season, episode), true);
       } catch {
         notify('No se pudo encontrar esa película o serie en el catálogo.', 'warning');
         pushAppUrl('/', true);
@@ -318,12 +370,13 @@ export default function App() {
   useEffect(() => {
     if (initialDeepLinkHandledRef.current) return;
     initialDeepLinkHandledRef.current = true;
-    if (initialRoute.mediaType && initialRoute.tmdbId) {
+    if ((initialRoute.mediaType && initialRoute.tmdbId) || initialRoute.slugQuery) {
       void openMediaFromRoute(
         initialRoute.mediaType,
         initialRoute.tmdbId,
         initialRoute.season || 1,
-        initialRoute.episode || 1
+        initialRoute.episode || 1,
+        initialRoute.slugQuery || ''
       );
     }
   }, [initialRoute, openMediaFromRoute]);
@@ -335,12 +388,13 @@ export default function App() {
       if (parsed.roomId) {
         setPlayerTarget(null);
         setActiveWatchRoomId(parsed.roomId);
-      } else if (parsed.mediaType && parsed.tmdbId) {
+      } else if ((parsed.mediaType && parsed.tmdbId) || parsed.slugQuery) {
         void openMediaFromRoute(
           parsed.mediaType,
           parsed.tmdbId,
           parsed.season || 1,
-          parsed.episode || 1
+          parsed.episode || 1,
+          parsed.slugQuery || ''
         );
       } else {
         setPlayerTarget(null);
@@ -841,10 +895,11 @@ export default function App() {
       hist?.serverId && hist.serverId.startsWith('html5-')
         ? hist.serverId
         : 'html5-orig';
+    const mediaTitle = getTitle(item);
     setPlayerTarget({
       tipo: mediaType,
       id: item.id,
-      titulo: getTitle(item),
+      titulo: mediaTitle,
       temporada: season,
       episodio: episode,
       imdbId: (!isHist && opts && 'imdbId' in opts ? opts.imdbId : undefined) || item.imdb_id || '',
@@ -853,7 +908,7 @@ export default function App() {
       resumeSeconds: resumeSec,
       preferredServerId: chosenProvId,
     });
-    pushAppUrl(buildMediaPath(mediaType, item.id, season, episode));
+    pushAppUrl(buildMediaPath(mediaType, item.id, mediaTitle, season, episode));
   };
 
   // Start a Watch2Together room from a movie/series or active player
@@ -1227,6 +1282,15 @@ export default function App() {
             apiKey={apiKey}
             language={tmdbLang}
             defaultProvider={defaultProvider}
+            isFavorite={
+              playerTarget ? isFavorite(playerTarget.id, playerTarget.tipo) : false
+            }
+            isInMyList={
+              playerTarget ? isInMyList(playerTarget.id, playerTarget.tipo) : false
+            }
+            onToggleFavorite={(item, mediaType) => toggleCollection('favorites', item, mediaType)}
+            onToggleMyList={(item, mediaType) => toggleCollection('mylist', item, mediaType)}
+            onSelectRelatedMedia={(item, mediaType) => handlePlayMedia(item, mediaType)}
             onClose={() => {
               setPlayerTarget(null);
               setActiveWatchRoomId(null);
@@ -1234,7 +1298,10 @@ export default function App() {
             }}
             onEpisodeUrlChange={(season, episode) => {
               if (playerTarget?.tipo === 'tv' && !activeWatchRoomId) {
-                pushAppUrl(buildMediaPath('tv', playerTarget.id, season, episode), true);
+                pushAppUrl(
+                  buildMediaPath('tv', playerTarget.id, playerTarget.titulo, season, episode),
+                  true
+                );
               }
             }}
             onSaveHistory={handleSaveHistory}
