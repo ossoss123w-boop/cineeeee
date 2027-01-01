@@ -12,8 +12,8 @@ interface NavbarProps {
   onOpenAuth: () => void;
   onSignOut: () => void;
   onOpenWatchLobby: () => void;
-  cleanMode: boolean;
-  onToggleCleanMode: (clean: boolean) => void;
+  language: 'es-ES' | 'en-US';
+  onChangeLanguage: (lang: 'es-ES' | 'en-US') => void;
   myListCount: number;
   pendingFriendsCount: number;
   user: User | null;
@@ -30,8 +30,8 @@ export function Navbar({
   onOpenAuth,
   onSignOut,
   onOpenWatchLobby,
-  cleanMode,
-  onToggleCleanMode,
+  language,
+  onChangeLanguage,
   myListCount,
   pendingFriendsCount,
   user,
@@ -41,6 +41,7 @@ export function Navbar({
   onOpenPremium,
 }: NavbarProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
+  const isEnglish = language === 'en-US';
 
   const navItems: { id: ViewName; label: string }[] = [
     { id: 'home', label: 'Inicio' },
@@ -150,35 +151,37 @@ export function Navbar({
             <Search className="w-4 h-4" />
           </button>
 
-          {/* Clean / Ads Toggle */}
+          {/* ES / ING Language Toggle */}
           <div
             role="group"
-            aria-label="Modo Clean o Ads"
-            className="hidden sm:inline-flex items-center p-0.5 rounded-lg bg-zinc-900/90 border border-white/10"
+            aria-label="Idioma de títulos y portadas ES o ING"
+            className="inline-flex items-center p-0.5 rounded-lg bg-zinc-900/90 border border-white/10 shrink-0"
           >
             <button
               type="button"
-              onClick={() => onToggleCleanMode(true)}
-              aria-pressed={cleanMode}
-              className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
-                cleanMode
-                  ? 'bg-emerald-500/20 text-emerald-300'
+              onClick={() => onChangeLanguage('es-ES')}
+              aria-pressed={!isEnglish}
+              title="Títulos y portadas en Español"
+              className={`px-2 sm:px-2.5 py-1 rounded-md text-xs font-bold tracking-wide transition-colors whitespace-nowrap ${
+                !isEnglish
+                  ? 'bg-[#e50914] text-white'
                   : 'text-zinc-400 hover:text-white'
               }`}
             >
-              Clean
+              ES
             </button>
             <button
               type="button"
-              onClick={() => onToggleCleanMode(false)}
-              aria-pressed={!cleanMode}
-              className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
-                !cleanMode
-                  ? 'bg-amber-500/20 text-amber-300'
+              onClick={() => onChangeLanguage('en-US')}
+              aria-pressed={isEnglish}
+              title="Titles & posters in English"
+              className={`px-2 sm:px-2.5 py-1 rounded-md text-xs font-bold tracking-wide transition-colors whitespace-nowrap ${
+                isEnglish
+                  ? 'bg-[#e50914] text-white'
                   : 'text-zinc-400 hover:text-white'
               }`}
             >
-              Ads
+              ING
             </button>
           </div>
 

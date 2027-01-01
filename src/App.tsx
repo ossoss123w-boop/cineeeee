@@ -67,7 +67,6 @@ const LOCAL_STORAGE_KEYS = {
   API_KEY: '7movies_tmdb_key_v1',
   TMDB_LANG: '7movies_tmdb_lang_v1',
   PROVIDER: '7movies_provider_v3',
-  CLEAN_MODE: '7movies_clean_mode_v1',
   FAVORITES: 'bymonta_favorites_v1',
   MY_LIST: '7movies_mylist_v1',
   WATCHLIST: 'bymonta_watchlist_v1',
@@ -220,16 +219,14 @@ export default function App() {
   const [apiKey] = useState<string>(
     () => localStorage.getItem(LOCAL_STORAGE_KEYS.API_KEY) || getDefaultTmdbKey()
   );
-  const [tmdbLang] = useState<string>(
-    () => localStorage.getItem(LOCAL_STORAGE_KEYS.TMDB_LANG) || 'es-ES'
-  );
+  const [tmdbLang, setTmdbLang] = useState<'es-ES' | 'en-US'>(() => {
+    const saved = localStorage.getItem(LOCAL_STORAGE_KEYS.TMDB_LANG);
+    return saved === 'en-US' ? 'en-US' : 'es-ES';
+  });
   const [defaultProvider] = useState<string>(() => {
     const stored = localStorage.getItem(LOCAL_STORAGE_KEYS.PROVIDER) || PROVEEDOR_DEFECTO;
     return getProviderById(stored).category === 'dub' ? getProviderById(stored).id : PROVEEDOR_DEFECTO;
   });
-  const [cleanMode, setCleanMode] = useState<boolean>(
-    () => localStorage.getItem(LOCAL_STORAGE_KEYS.CLEAN_MODE) !== 'false'
-  );
 
   // Auth, Profile & VIP Access
   const [user, setUser] = useState<User | null>(null);
@@ -283,6 +280,20 @@ export default function App() {
       toastTimerRef.current = window.setTimeout(() => setToast(null), 3600);
     },
     []
+  );
+
+  const handleChangeTmdbLang = useCallback(
+    (nextLang: 'es-ES' | 'en-US') => {
+      setTmdbLang(nextLang);
+      localStorage.setItem(LOCAL_STORAGE_KEYS.TMDB_LANG, nextLang);
+      notify(
+        nextLang === 'en-US'
+          ? 'Modo ING activo: títulos y portadas en inglés'
+          : 'Modo ES activo: títulos y portadas en español',
+        'success'
+      );
+    },
+    [notify]
   );
 
   // Test Firestore connectivity on mount
@@ -523,7 +534,7 @@ export default function App() {
     setHomeLoading(true);
     setHomeError('');
     try {
-      const watchRegion = tmdbLang === 'es-MX' ? 'MX' : 'ES';
+      const watchRegion = tmdbLang === 'en-US' ? 'US' : 'ES';
       const [trendRes, topMovieRes, animeRes, acclaimedRes, spanishRes] = await Promise.all([
         tmdbFetch<{ results?: MediaItem[] }>('/trending/all/day', { page: 1 }, apiKey, tmdbLang),
         tmdbFetch<{ results?: MediaItem[] }>('/trending/all/week', { page: 1 }, apiKey, tmdbLang),
@@ -1081,11 +1092,8 @@ export default function App() {
           onOpenAuth={() => setAuthOpen(true)}
           onSignOut={handleSignOut}
           onOpenWatchLobby={() => setWatchLobbyOpen(true)}
-          cleanMode={cleanMode}
-          onToggleCleanMode={(nextClean) => {
-            setCleanMode(nextClean);
-            localStorage.setItem(LOCAL_STORAGE_KEYS.CLEAN_MODE, String(nextClean));
-          }}
+          language={tmdbLang}
+          onChangeLanguage={handleChangeTmdbLang}
           myListCount={mylist.length}
           pendingFriendsCount={pendingIncomingCount}
           user={user}
@@ -1120,11 +1128,6 @@ export default function App() {
               history={history}
               loading={homeLoading}
               errorMsg={homeError}
-              cleanMode={cleanMode}
-              onDisableAds={() => {
-                setCleanMode(true);
-                localStorage.setItem(LOCAL_STORAGE_KEYS.CLEAN_MODE, 'true');
-              }}
               onRetry={loadHomeData}
               isFavorite={isFavorite}
               isInMyList={isInMyList}
@@ -1197,6 +1200,7 @@ export default function App() {
           isOpen={searchOpen}
           apiKey={apiKey}
           language={tmdbLang}
+          onChangeLanguage={handleChangeTmdbLang}
           onClose={() => setSearchOpen(false)}
           onSelectMedia={(item, mediaType) => setDetailTarget({ item, mediaType })}
         />

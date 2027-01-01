@@ -10,6 +10,7 @@ import {
   normalizeVipCode,
 } from '../src/services/vipService.ts';
 import { sanitizeHttpUrl, sortedPairId, isValidUsername } from '../src/utils/security.ts';
+import { mergeBilingualSearchResults, sanitizeSearchQuery } from '../src/utils/search.ts';
 import { buildMediaSlugUrl, parseMediaSlugQuery, slugifyMediaTitle } from '../src/utils/slug.ts';
 import {
   filterPlayableHlsLevels,
@@ -793,6 +794,72 @@ test('unique ?slug=... and ?slug=...&ep=N URLs build and parse deterministically
   assert.equal(bareSlug?.queryTitle, 'berserk ougon jidai hen iii kourin');
   assert.equal(bareSlug?.mediaTypeHint, 'tv');
   assert.equal(bareSlug?.episode, 1);
+});
+
+test('search query sanitizer cleans punctuation and bilingual merger ranks artwork and popularity first', () => {
+  assert.equal(sanitizeSearchQuery('  big ,mike  '), 'big mike');
+  assert.equal(sanitizeSearchQuery('spider-man... no_way!'), 'spider-man no way');
+  assert.equal(sanitizeSearchQuery(',,,...'), '');
+
+  const primaryEs = [
+    {
+      id: 1,
+      media_type: 'movie' as const,
+      title: 'Big Mike (Sin foto)',
+      poster_path: null,
+      backdrop_path: null,
+      popularity: 12,
+      vote_count: 1,
+      vote_average: 0,
+    },
+    {
+      id: 2,
+      media_type: 'movie' as const,
+      title: 'El Gran Mike',
+      poster_path: null,
+      backdrop_path: null,
+      popularity: 45,
+      vote_count: 200,
+      vote_average: 7.4,
+    },
+    {
+      id: 3,
+      media_type: 'person' as unknown as 'movie',
+      title: 'Ignored Person',
+      popularity: 999,
+    },
+  ];
+  const secondaryEn = [
+    {
+      id: 2,
+      media_type: 'movie' as const,
+      title: 'The Big Mike',
+      poster_path: '/en-poster-2.jpg',
+      backdrop_path: '/en-backdrop-2.jpg',
+      popularity: 52,
+      vote_count: 220,
+      vote_average: 7.4,
+    },
+    {
+      id: 4,
+      media_type: 'tv' as const,
+      name: 'Mike Series',
+      poster_path: '/en-poster-4.jpg',
+      popularity: 18,
+      vote_count: 30,
+      vote_average: 6.8,
+    },
+  ];
+
+  const merged = mergeBilingualSearchResults(primaryEs, secondaryEn);
+  assert.equal(merged.length, 3);
+  // Item 2 keeps Spanish title from primary while inheriting missing English poster & topping popularity
+  assert.equal(merged[0].id, 2);
+  assert.equal(merged[0].title, 'El Gran Mike');
+  assert.equal(merged[0].poster_path, '/en-poster-2.jpg');
+  // Item 4 with artwork beats Item 1 without artwork even though both are ordered after Item 2
+  assert.equal(merged[1].id, 4);
+  assert.equal(merged[2].id, 1);
 });
 
 
